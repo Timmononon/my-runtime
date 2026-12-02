@@ -247,6 +247,8 @@ async def _record_line(reader: asyncio.StreamReader, limit: int) -> bytes:
     try:
         line = await reader.readuntil(b"\n")
     except asyncio.IncompleteReadError as error:
+        # EOF between records is a clean stream boundary.
+        # EOF with pending bytes means the last record was truncated.
         if not error.partial:
             return b""
         raise FeishuTransportError(_STREAM_INTEGRITY, status="disconnected") from None
