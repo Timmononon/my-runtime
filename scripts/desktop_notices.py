@@ -17,6 +17,8 @@ def write_frontend_notices(frontend: Path, output: Path) -> None:
         package = (frontend / relative).resolve()
         if not package.is_relative_to(frontend / "node_modules"):
             raise ValueError(f"Expected an installed frontend dependency at {relative}")
+        # The lock can list optional packages absent from this platform's installation.
+        # Include their notices only when the package is present in the build tree.
         if record.get("optional") and not package.exists():
             continue
         metadata = json.loads((package / "package.json").read_text(encoding="utf-8"))
