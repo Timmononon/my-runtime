@@ -51,6 +51,8 @@ def assess(raw, *, bot_open_id, allowed_senders, required_keywords, active_since
         return "bot_sender", None
     if raw.get("sender_id") not in allowed_senders:
         return "sender_not_allowed", None
+    # Match the bot's structured mention ID supplied by the event envelope.
+    # The display name or mention-like text in the message grants no admission.
     mentions = raw.get("mentions")
     if not isinstance(mentions, list) or not any(isinstance(entry, dict) and entry.get("id") == bot_open_id
                                                  for entry in mentions):
