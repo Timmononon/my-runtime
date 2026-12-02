@@ -23,6 +23,8 @@ def _status_payload(result):
         raise TypeError("Invalid local diagnostic response")
     if result.outcome not in {"known", "not_executed", "unknown"}:
         raise ValueError("Invalid local diagnostic outcome")
+    # Return the diagnostic fields the UI needs from the structured result.
+    # Raw command text and unlisted identity fields stay outside this response.
     source = result.data
     safe = {key: source[key] for key in ("cli_installed", "app_configured")
             if type(source.get(key)) is bool}
