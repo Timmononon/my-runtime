@@ -136,6 +136,8 @@ def requested_scopes(value, file=None):
             if not isinstance(value, list) or not all(isinstance(name, str) for name in value):
                 raise ConnectionError("JSON 权限文件需要包含权限名称列表。")
             value = " ".join(value)
+    # Normalize file and inline scopes together, keeping first occurrence order.
+    # Validate the resulting names before passing them to the authorization CLI.
     names = list(dict.fromkeys(value.replace(",", " ").split()))
     if (not names or len(" ".join(names)) > 24000 or any(name != "offline_access" and not re.fullmatch(
             r"[a-z][a-z0-9_.]*(?::[a-z0-9_.]+)+", name) for name in names)):
