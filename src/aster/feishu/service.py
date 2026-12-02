@@ -354,6 +354,8 @@ class FeishuTaskService:
                                   (source["id"], message_id, sender_id if remote_id(sender_id, "ou_") else None,
                                    received_at, "rejected" if reason else "pending", reason, text,
                                    source["authority_generation"], revision, request_id))
+            # Only a new receipt updates the source timestamp and reaches the wakeup.
+            # A redelivered message keeps the disposition recorded on its first receipt.
             if inserted.rowcount != 1:
                 return
             db.execute("UPDATE feishu_task_sources SET last_event_at=? WHERE id=?", (received_at, source["id"]))
