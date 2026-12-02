@@ -60,6 +60,8 @@ def create_feishu_tasks_router(coordinator):
                      limit: int = Query(default=50, ge=1, le=100)):
         rows = service.events(source_id, before=before, limit=limit)
         tail = rows[-1]["seq"] if rows else None
+        # The list is newest first, so the last sequence is the next page boundary.
+        # Probe for one older record to distinguish a full final page from a continuation.
         has_more = bool(tail and service.events(source_id, before=tail, limit=1))
         return {"events": rows, "next_before": tail if has_more else None}
 
