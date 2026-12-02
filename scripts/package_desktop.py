@@ -85,6 +85,8 @@ def validate_runtime(runtime: Path, version: str) -> None:
                  "Lib/site-packages/aster/web/static/index.html", "LICENSE.txt", "runtime-manifest.json"):
         if not (runtime / name).is_file():
             raise ValueError(f"Missing portable runtime file: {name}")
+    # File presence alone does not identify the runtime intended for this installer.
+    # Check the manifest against the target platform and Aster release version.
     manifest = json.loads((runtime / "runtime-manifest.json").read_bytes())
     if (manifest.get("schema_version") != 1 or manifest.get("platform") != "win-amd64"
             or manifest.get("aster_version") != version or not manifest.get("packages")
