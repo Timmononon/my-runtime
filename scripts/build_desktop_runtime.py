@@ -148,6 +148,8 @@ def install_wheels(runtime: Path, work: Path, wheel: Path, cache: Path) -> tuple
     for record in dest.glob("*.dist-info/RECORD"):
         with record.open(encoding="utf-8", newline="") as stream:
             rows = list(csv.reader(stream))
+        # Drop RECORD entries for files installed outside the package directory.
+        # The portable tree keeps package-local installation metadata.
         kept = [row for row in rows if not row[0].startswith("../")]
         if len(kept) < len(rows):
             with record.open("w", encoding="utf-8", newline="") as stream:
