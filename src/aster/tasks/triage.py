@@ -182,6 +182,8 @@ class TaskTriageService:
             key = None  # Saving configuration before entering a key is allowed.
         if key and key in dumps(config):
             raise ValueError("Task triage settings cannot contain provider credentials")
+        # Match the revision again at write time after checking the provider settings.
+        # A concurrent settings update must not be overwritten by the validated patch.
         with self.store.transaction() as db:
             changed = db.execute("UPDATE task_triage_settings SET document=?,revision=revision+1 WHERE id=1 AND revision=?",
                                  (dumps(config), expected_revision))
