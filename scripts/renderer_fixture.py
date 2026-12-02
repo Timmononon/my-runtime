@@ -24,6 +24,8 @@ async def prepare_desktop_context(context, origin: str, ticket: str, static_root
         if request.method not in {"GET", "HEAD"}:
             await route.fallback()
             return
+        # Resolve requests through the collected build files instead of joining URL paths.
+        # A request for an unlisted asset gets a 404 even if a file exists on disk.
         path = files.get(unquote(urlsplit(request.url).path))
         if path is None:
             await route.fulfill(status=404)
