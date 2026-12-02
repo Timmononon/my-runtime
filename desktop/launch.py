@@ -30,6 +30,8 @@ def available_loopback_port(preferred: int = 8765) -> int:
         except OSError as error:
             if error.errno not in (errno.EADDRINUSE, errno.EACCES):
                 raise
+            # A busy or reserved preferred port can fall back to an OS-assigned port.
+            # This probe releases its socket on return, so startup still handles bind races.
             probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
 
