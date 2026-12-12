@@ -236,9 +236,15 @@ async def test_workbench_browser_upload_approval_deliverable_and_branch(workbenc
                 await page.locator('input[type="file"]').set_input_files({"name": "diagram.png", "mimeType": "image/png", "buffer": attachment_image()})
                 await expect(page.locator(".draft-attachments").get_by_text("diagram.png", exact=True)).to_be_visible()
                 assert len((await api.get("/sessions")).json()["sessions"]) == 1
-                await send(page, "测试附件")
+                async with page.expect_response(
+                    lambda response: response.request.method == "POST" and urlsplit(response.url).path.endswith("/runs")
+                ) as submitted:
+                    await send(page, "测试附件")
+                accepted = await (await submitted.value).json()
+                assert accepted["session_id"] == sid
                 detail = (await api.get(f"/sessions/{sid}")).json()
-                outcome = await wait_run(api, detail["runs"][0]["id"])
+                assert [run["id"] for run in detail["runs"]] == [accepted["id"]]
+                outcome = await wait_run(api, accepted["id"])
                 assert outcome["status"] == "completed", outcome.get("error")
                 await expect(page.get_by_text("离线验收：已读取附件 diagram.png；有效图片 1 张。", exact=True)).to_be_visible()
                 await send(page, "测试审批")
