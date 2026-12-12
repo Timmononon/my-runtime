@@ -316,6 +316,8 @@ async def test_deliverable_preview_browser_csp_scope_and_close(tmp_path):
 
 @pytest.mark.browser
 async def test_preview_external_assets_csp_blocks_network_and_filters_private_files(tmp_path):
+    from playwright.async_api import expect
+
     preview, browser = PreviewManager(), BrowserManager(tmp_path / "profiles")
     site = tmp_path / "site"
     site.mkdir()
@@ -342,8 +344,9 @@ async def test_preview_external_assets_csp_blocks_network_and_filters_private_fi
         page_id = opened.data["pages"][0]["page_id"]
         page = browser._pages[page_id].page
         frame = page.frame_locator("iframe[data-aster-preview]")
-        assert await frame.locator("h1").inner_text() == "External JS ready"
-        assert await frame.locator("h1").evaluate("e => getComputedStyle(e).color") == "rgb(1, 91, 173)"
+        # The iframe can expose its initial heading before the approved assets finish loading.
+        await expect(frame.locator("h1")).to_have_text("External JS ready")
+        await expect(frame.locator("h1")).to_have_css("color", "rgb(1, 91, 173)")
         blocked = await frame.locator("body").evaluate("async () => { try { await fetch('http://127.0.0.1:9/no-api-token'); return false; } catch(e) {return true;} }")
         assert blocked
         screenshot = await tools["browser_screenshot"].execute({"page_id": page_id}, ctx)
