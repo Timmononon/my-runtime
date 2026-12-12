@@ -5,7 +5,5 @@ src/aster/web/static/** -text
 frontend/index.html text eol=lf
 src/aster/sandbox/vendor/** -text
 
-# Original/adapted BFCL sources and frozen evaluation identities are byte-pinned.
-# Preserve split manifests and dependency locks without newline conversion.
-src/aster/evaluation/_vendor/bfcl_v4/** -text
+# Preserve evaluation fixtures without newline conversion.
 evals/** -text
