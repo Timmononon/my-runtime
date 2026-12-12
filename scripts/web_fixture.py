@@ -74,6 +74,36 @@ class WorkbenchFixtureModel:
     def subagent_plan(self, prompt):
         """Exercise real reader or writer tools before accepting the parent's evidence."""
         assignment = self.settings.get("_local_task") or {}
+        if not assignment and prompt == "请核对 Project K 的报告语言并整理交付清单":
+            # Distinct parent and worker charges catch accidental double counting.
+            usage = Usage(input_tokens=1040, output_tokens=10)
+
+            def summarize(items, _tools):
+                completed = json.loads(items[-1].content)["state"] == "completed"
+                return ModelTurn("项目说明已核对，交付清单可下载。" if completed else "项目交付准备尚未完成。", usage=usage)
+
+            return [ModelTurn(tool_calls=[ToolCall("prepare-delivery", "task_delegate", {
+                "title": "Project K 交付准备", "goal": prompt,
+                "workers": [{"title": "核对报告语言", "role": "worker", "goal": "读取项目说明并确认报告语言"},
+                            {"title": "整理交付清单", "role": "worker", "goal": "生成项目交付清单并登记成果"}]})],
+                usage=usage), summarize]
+        if assignment.get("subagent_mode") == "work" and prompt == "读取项目说明并确认报告语言":
+            usage = Usage(input_tokens=240, output_tokens=10)
+            note = Path(assignment["source_cwd"]) / "fixture-note.txt"
+            return [ModelTurn(tool_calls=[ToolCall("read-note", "file_read", {"path": str(note)})], usage=usage),
+                    ModelTurn(tool_calls=[ToolCall("choose-language", "ask_user_question", {
+                        "question": "项目报告使用哪种语言？", "options": ["中文", "英文"]})], usage=usage),
+                    ModelTurn("已核对项目说明并确认报告语言。", usage=usage)]
+        if assignment.get("subagent_mode") == "work" and prompt == "生成项目交付清单并登记成果":
+            usage = Usage(input_tokens=600, output_tokens=40)
+            name = "delivery-checklist.txt"
+            return [ModelTurn(tool_calls=[ToolCall("find-tools", "tool_search", {
+                        "query": "select:file_write,present_deliverable"})], usage=usage),
+                    ModelTurn(tool_calls=[ToolCall("save-checklist", "file_write", {
+                        "path": name, "content": "Project K 交付清单\n项目说明\n验收报告\n"})], usage=usage),
+                    ModelTurn(tool_calls=[ToolCall("publish-checklist", "present_deliverable", {
+                        "path": name, "title": "项目交付清单"})], usage=usage),
+                    ModelTurn("已登记项目交付清单。", usage=usage)]
         if not assignment and prompt == "核对 Project K 的两份交付时间并补查":
             def add_batch(items, tools):
                 assert [t.name for t in tools] == ["task_delegate"]

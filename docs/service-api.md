@@ -67,6 +67,16 @@ Worker 会话不能启用，运行中向 `/messages` 补充内容也不能切换
 消息由受限工具 `subagent_message` 接受 `{to_worker_id,text}`，发送者由运行绑定确定。
 正文是未受信任的纯文本，最多 500 字。仅确认发送，不代表已读。消息不会启动新运行。
 
+分工详情 `GET /runs/{id}/subagents` 还提供以下面板数据。兼容旧服务的客户端应允许字段缺失。
+
+| 字段 | 范围 |
+|---|---|
+| `worker_usage` | 当次工单所有子任务和复核员合计，含 `model_requests`、`tool_calls`、`input_tokens`、`output_tokens` 和 `cost_estimate`。不计父运行。缺失的计数为 `null`，价格缺失、币种或计价版本不同则费用状态为 `unknown` |
+| `workers[].activity` | 最多最近 24 条关键事件，按事件 ID 递增。每项含 `event_id`、`at`（Unix 秒）和 `type`，按类型可带工具名 `name`、`duration_ms`、`is_error`、`outcome` 或运行 `status`。任务是否完成以 `workers[].state` 为准 |
+| `workers[].activity_truncated` | 有更早的关键事件时为 `true`。无运行或已删除的成员返回空活动列表 |
+
+面板读取只查询已有记录。轻量运行接口不包含上述详情，活动摘要不返回工具参数、请求头、消息正文或原始输出。
+
 | 接口 | 用途 |
 |---|---|
 | `GET /subagents/profiles` | 读取全局角色及独立的 `revision` |

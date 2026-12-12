@@ -176,6 +176,10 @@ def _worker_detail(worker, *, live):
             item[key] = [safe_text(path, 1024) or "已隐藏" for path in worker.get(key, [])]
     item["answer"] = worker.get("answer") if worker["state"] == "completed" else None
     item["cost_estimate"] = _pick(worker.get("cost_estimate") or {}, ("status", "amount", "currency"))
+    activity = [] if worker.get("removed") else worker.get("activity", [])
+    item["activity"] = [_pick(row, ("event_id", "at", "type", "name", "duration_ms", "outcome", "is_error", "status"))
+                        for row in activity]
+    item["activity_truncated"] = bool(activity and worker.get("activity_truncated"))
     item["artifacts"] = [_pick(a, ("artifact_id", "filename", "mime_type", "size"))
                          for a in worker.get("artifacts", []) if a.get("artifact_id")]
     item["gaps"] = [gap for gap in worker.get("gaps", []) if isinstance(gap, str)]
@@ -205,6 +209,9 @@ def supervised_detail(coordinator, run_id):
     value = _pick(data, ("id", "title", "source_session_id", "parent_run_id", "state", "revision",
                          "attention", "wall_seconds"))
     value["parent_status"] = run["status"]
+    usage = data["worker_usage"]
+    value["worker_usage"] = _pick(usage, ("input_tokens", "output_tokens", "model_requests", "tool_calls"))
+    value["worker_usage"]["cost_estimate"] = _pick(usage["cost_estimate"], ("status", "amount", "currency"))
     workers = [_worker_detail(worker, live=run["status"] not in TERMINAL) for worker in data["workers"]]
     value.update(visible_batch(data, workers))
     choices = visible_choices(coordinator.store.run_request(run_id))

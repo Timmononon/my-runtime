@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { ApiError, download, post, readableError, request } from "./api";
 import { Icon } from "./icons";
 import { Modal, activeStatus } from "./ui";
 import { sandboxSummary } from "./SandboxSettings";
+import { WorkerActivity, type ActivityEvent } from "./SubagentActivity";
 import type { Artifact, CommandSandbox, SubagentTicket } from "./types";
 
 export const SUBAGENT_DETAILS = "subagent_details_v1";
@@ -44,10 +45,21 @@ type Receipt = {
 };
 
 type UnknownExecution = { id: string; tool_name: string; tool_call_id: string };
+export type WorkerUsage = {
+  model_requests?: number | null;
+  tool_calls?: number | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cost_estimate?: {
+    status?: string;
+    amount?: string | null;
+    currency?: string | null;
+  };
+};
 export type WorkerDetail = Omit<
   SubagentTicket["workers"][number],
   "pending_requests"
-> & {
+> & WorkerUsage & {
   profile?: string;
   profile_name?: string;
   sandbox?: CommandSandbox;
@@ -68,15 +80,8 @@ export type WorkerDetail = Omit<
   elapsed_seconds?: number | null;
   execution_seconds?: number | null;
   waiting_seconds?: number | null;
-  model_requests?: number | null;
-  tool_calls?: number | null;
-  input_tokens?: number | null;
-  output_tokens?: number | null;
-  cost_estimate?: {
-    status?: string;
-    amount?: string | null;
-    currency?: string | null;
-  };
+  activity?: ActivityEvent[];
+  activity_truncated?: boolean;
   gaps: string[];
   evidence: { records: Receipt[]; truncated: boolean };
   artifacts: Artifact[];
@@ -87,6 +92,7 @@ export type TurnDetail = Omit<SubagentTicket, "workers"> & {
   parent_status: string;
   revision: number;
   wall_seconds?: number | null;
+  worker_usage?: WorkerUsage;
   workers: WorkerDetail[];
 };
 const enc = encodeURIComponent;
@@ -170,12 +176,47 @@ export function elapsed(value?: number | null) {
     ? `${value.toFixed(1)} 秒`
     : `${Math.floor(value / 60)} 分 ${Math.floor(value % 60)} 秒`;
 }
-const count = (n?: number | null) => (n == null ? "未知" : n.toLocaleString());
+const validCount = (n?: number | null): n is number =>
+  n != null && Number.isSafeInteger(n) && n >= 0;
+export const count = (n?: number | null) => (validCount(n) ? n.toLocaleString("zh-CN") : "未知");
+
+export function tokenLabel(usage: WorkerUsage) {
+  const { input_tokens: input, output_tokens: output } = usage;
+  return validCount(input) && validCount(output) && validCount(input + output)
+    ? `${count(input + output)} Token` : "Token 未知";
+}
+
+export function costLabel(price: WorkerUsage["cost_estimate"]) {
+  return price?.status === "estimated" && price.amount != null && price.currency
+    ? `${price.amount} ${price.currency}` : "未知";
+}
+
+function Deliverables({ artifacts }: { artifacts: Artifact[] }) {
+  const [error, setError] = useState("");
+  return (
+    <div className="subagent-deliverables">
+      {artifacts.map((artifact) => (
+        <button
+          className="text-button"
+          type="button"
+          key={artifact.artifact_id}
+          onClick={() => {
+            setError("");
+            void download(artifact.artifact_id, artifact.filename || "artifact")
+              .catch((err) => setError(readableError(err)));
+          }}
+        >
+          <Icon name="download" size={14} /> 下载{" "}
+          {artifact.filename || "已登记成果"}
+        </button>
+      ))}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
+}
 
 function Evidence({ worker }: { worker: WorkerDetail }) {
-  const price = worker.cost_estimate;
   const sandbox = sandboxSummary(worker.sandbox);
-  const [error, setError] = useState("");
   return (
     <div className="supervision-evidence">
       {worker.goal && <p className="supervision-goal">目标 · {worker.goal}</p>}
@@ -233,13 +274,7 @@ function Evidence({ worker }: { worker: WorkerDetail }) {
           {count(worker.input_tokens)} / {count(worker.output_tokens)}
         </dd>
         <dt>估算费用</dt>
-        <dd>
-          {price?.status === "estimated" &&
-          price.amount != null &&
-          price.currency
-            ? `${price.amount} ${price.currency}`
-            : "未知"}
-        </dd>
+        <dd>{costLabel(worker.cost_estimate)}</dd>
       </dl>
       {worker.state === "completed" && worker.answer && (
         <p className="supervision-answer">{worker.answer}</p>
@@ -311,23 +346,7 @@ function Evidence({ worker }: { worker: WorkerDetail }) {
           ))}
         </details>
       )}
-      {worker.artifacts.map((artifact) => (
-        <button
-          className="text-button"
-          type="button"
-          key={artifact.artifact_id}
-          onClick={() =>
-            void download(
-              artifact.artifact_id,
-              artifact.filename || "artifact",
-            ).catch((err) => setError(readableError(err)))
-          }
-        >
-          <Icon name="download" size={14} /> 下载{" "}
-          {artifact.filename || "已登记成果"}
-        </button>
-      ))}
-      {error && <p role="alert">{error}</p>}
+      {!!worker.artifacts.length && <Deliverables artifacts={worker.artifacts} />}
     </div>
   );
 }
@@ -350,6 +369,8 @@ export function WorkerActions({
   reload: () => void;
 }) {
   const [action, setAction] = useState<Action | null>(null);
+  const panelId = useId();
+  const [view, setView] = useState<"activity" | "results" | "artifacts" | null>(null);
   const [content, setContent] = useState("");
   const [evidence, setEvidence] = useState("");
   const [decision, setDecision] = useState("");
@@ -362,6 +383,24 @@ export function WorkerActions({
   }, [live]);
   const stop = live && worker.can_cancel && activeStatus(turn.parent_status);
   const steer = live && worker.can_steer && activeStatus(turn.parent_status);
+  const showActivity = !!worker.run_id && !worker.removed && Array.isArray(worker.activity);
+  const showArtifacts = !worker.removed && worker.artifacts.length > 0;
+  const expanded = (view === "activity" && !showActivity) || (view === "artifacts" && !showArtifacts)
+    ? null : view;
+  const toggle = (name: NonNullable<typeof view>, text: string) => (
+    <button
+      type="button"
+      className="text-button subagent-disclosure"
+      aria-label={`${text} · ${worker.title}`}
+      aria-controls={panelId}
+      aria-expanded={expanded === name}
+      onClick={() => setView(expanded === name ? null : name)}
+    >
+      {name === "artifacts" && <Icon name="file" size={13} />}
+      {text}{name === "artifacts" && ` (${worker.artifacts.length})`}
+      <Icon name="down" size={12} />
+    </button>
+  );
   const open = (next: Action) => {
     setError("");
     setContent("");
@@ -459,13 +498,12 @@ export function WorkerActions({
   return (
     <>
       <div className="supervision-links">
-        <details>
-          <summary>结果与用量 · {elapsed(worker.elapsed_seconds)}</summary>
-          <Evidence worker={worker} />
-        </details>
+        {showActivity && toggle("activity", "查看过程")}
+        {!worker.removed && toggle("results", "结果与用量")}
+        {showArtifacts && toggle("artifacts", "查看成果")}
         {worker.session_id && !worker.removed && (
           <button
-            className="text-button"
+            className="text-button subagent-open-worker"
             type="button"
             onClick={() => links.openWorker(worker.session_id!)}
           >
@@ -519,6 +557,17 @@ export function WorkerActions({
           </button>
         )}
       </div>
+      {!worker.removed && (
+        <div id={panelId} className="subagent-inspect" hidden={!expanded}>
+          {expanded === "activity" ? (
+            <WorkerActivity worker={worker} />
+          ) : expanded === "artifacts" ? (
+            <Deliverables artifacts={worker.artifacts} />
+          ) : (
+            <Evidence worker={worker} />
+          )}
+        </div>
+      )}
       {!links.readOnly &&
         !activeStatus(turn.parent_status) &&
         worker.unknown_executions.map((execution) => (

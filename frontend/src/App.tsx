@@ -1683,7 +1683,8 @@ export default function App() {
         top: container.scrollTop + el.getBoundingClientRect().top - container.getBoundingClientRect().top - 12,
         behavior: "instant",
       });
-      (el.querySelector("summary") || el).focus({preventScroll: true});
+      (el.querySelector<HTMLElement>(":scope > summary, :scope > header .subagent-toggle") || el)
+        .focus({preventScroll: true});
     }
     setTurnTarget(null);
   }, [turnTarget, loading, identityLoading, view, detail, markScrolledUp]);

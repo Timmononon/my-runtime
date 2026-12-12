@@ -1,17 +1,63 @@
 """Offline projections and human actions scoped to a single supervised assignment."""
 from __future__ import annotations
 
+import re
 import time
 
-from aster.engine.telemetry import participant_stats, wall_seconds
+from aster.engine.telemetry import participant_stats, wall_seconds, worker_usage
 from aster.platform.filesystem import digest
-from aster.state.store import StateError
+from aster.state.store import TERMINAL, StateError
 from aster.tasks.evidence import safe_text
 
 _GAP = {"permission": "权限不足", "io": "未能读取", "validation": "参数或版本校验未通过",
         "unverified_reference": "引用未在回执中核实", "empty_read": "未读到指定内容",
         "missing": "缺少必需回执", "truncated": "读取或摘录已截断", "withheld": "敏感内容已隐藏",
         "process": "命令未成功完成", "timeout": "操作超时", "sandbox": "沙箱拒绝操作"}
+_ACTIVITY_LIMIT = 24
+
+
+def _recent_activity(store, session_id, run_id):
+    """Read a short indexed tail, never entire transcripts, tool payloads or streaming deltas."""
+    with store._lock:
+        rows = store.connection.execute("""
+            SELECT e.event_id,e.created_at,e.type,r.status,t.tool_name,
+                   CASE WHEN e.type IN ('tool.finished','model.finished')
+                        THEN json_extract(e.payload_json,'$.outcome') END AS outcome,
+                   CASE WHEN e.type IN ('tool.finished','model.finished')
+                         AND json_type(e.payload_json,'$.duration_ms') IN ('integer','real')
+                        THEN json_extract(e.payload_json,'$.duration_ms') END AS duration_ms,
+                   CASE WHEN e.type='tool.finished' THEN json_type(e.payload_json,'$.is_error') END AS is_error
+            FROM events e JOIN runs r ON r.id=e.run_id AND r.session_id=e.session_id
+            LEFT JOIN tool_executions t ON e.type IN ('tool.started','tool.finished')
+                AND t.run_id=e.run_id AND t.session_id=e.session_id
+                AND t.tool_call_id=json_extract(e.payload_json,'$.tool_call_id')
+                AND t.tool_name=json_extract(e.payload_json,'$.name')
+            WHERE e.run_id=? AND e.session_id=?
+                AND e.type IN ('run.started','run.finished','model.request','model.finished','model.retry',
+                               'tool.started','tool.finished','approval.waiting','question.waiting')
+                AND (e.type NOT IN ('tool.started','tool.finished') OR t.id IS NOT NULL)
+                AND (e.type NOT IN ('model.request','model.finished') OR EXISTS (
+                    SELECT 1 FROM usage u WHERE u.run_id=e.run_id AND u.id=json_extract(e.payload_json,'$.request_id')))
+                AND (e.type NOT IN ('approval.waiting','question.waiting') OR EXISTS (
+                    SELECT 1 FROM pending_requests p WHERE p.run_id=e.run_id AND p.session_id=e.session_id
+                    AND p.id=json_extract(e.payload_json,'$.request_id') AND p.kind||'.waiting'=e.type))
+            ORDER BY e.event_id DESC LIMIT ?""", (run_id, session_id, _ACTIVITY_LIMIT + 1)).fetchall()
+    activity = []
+    for row in reversed(rows[:_ACTIVITY_LIMIT]):
+        item = {"event_id": row["event_id"], "type": row["type"], "at": row["created_at"]}
+        name = row["tool_name"]
+        if name and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,119}", name) and safe_text(name, 120):
+            item["name"] = name
+        if row["type"] == "run.finished" and row["status"] in TERMINAL:
+            item["status"] = row["status"]
+        if row["outcome"] in ("completed", "failed", "interrupted", "cancelled", "unknown", "known", "not_executed"):
+            item["outcome"] = row["outcome"]
+        if row["is_error"] in ("true", "false"):
+            item["is_error"] = row["is_error"] == "true"
+        if row["duration_ms"] is not None and 0 <= row["duration_ms"] < float("inf"):
+            item["duration_ms"] = row["duration_ms"]
+        activity.append(item)
+    return activity, len(rows) > _ACTIVITY_LIMIT
 
 
 class SubagentControls:
@@ -67,15 +113,17 @@ class SubagentControls:
         if not ticket:
             return None
         parent = self.store.get_run(parent_run_id)
-        ticket["wall_seconds"] = wall_seconds(parent)
+        now = time.time()
+        ticket["wall_seconds"] = wall_seconds(parent, now)
         live = parent["status"] == "running" and not ticket["cancel_requested"]
         unknown = self.store.has_unresolved(ticket["source_session_id"])
         for worker in ticket["workers"]:
             binding = self._checked_subagent(ticket, worker)
-            rid = worker["run_id"]
+            rid = worker["run_id"] if binding else None
             active = worker["state"] in {"queued", "working", "waiting"}
             worker.update(can_cancel=False, can_steer=False, can_followup=False, unknown_executions=[],
-                          gaps=[], file_reads=[], **participant_stats(self.store, rid, self.coordinator.data_dir))
+                          activity=[], activity_truncated=False, gaps=[], file_reads=[],
+                          **participant_stats(self.store, rid, self.coordinator.data_dir, now, include_pricing_version=True))
             if not binding:
                 worker.update(answer="", artifacts=[], removed=True)
                 continue
@@ -103,12 +151,14 @@ class SubagentControls:
             if proof.get("truncated"):
                 worker["gaps"].append("证据较多，仅展示部分记录。")
             if rid:
+                worker["activity"], worker["activity_truncated"] = _recent_activity(self.store, worker["session_id"], rid)
                 with self.store._lock:
                     rows = self.store.connection.execute(
                         "SELECT id,tool_name,tool_call_id FROM tool_executions WHERE run_id=? AND session_id=? "
                         "AND state='outcome_unknown'", (rid, worker["session_id"])).fetchall()
                 worker["unknown_executions"] = [{"id": r["id"], "tool_name": safe_text(r["tool_name"], 120),
                                                   "tool_call_id": safe_text(r["tool_call_id"], 120)} for r in rows]
+        ticket["worker_usage"] = worker_usage(ticket["workers"])
         return ticket
 
     def _supervised_target(self, rid, worker_id):

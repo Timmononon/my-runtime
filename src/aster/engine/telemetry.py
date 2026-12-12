@@ -101,6 +101,25 @@ def cost_estimate(store, run, data_dir):
             "pricing_version": pricing.version, "requests": len(usage)}
 
 
+def _combined_cost(prices):
+    if (prices and all(p["status"] == "estimated" and p["currency"] and p.get("pricing_version")
+                       and p["amount"] is not None for p in prices)
+            and len({(p["currency"], p["pricing_version"]) for p in prices}) == 1):
+        total = sum((Decimal(p["amount"]) for p in prices), Decimal(0))
+        return {"status": "estimated", "amount": format(total, "f"), "currency": prices[0]["currency"]}
+    return {"status": "unknown", "currency": None, "amount": None}
+
+
+def worker_usage(workers):
+    """Aggregate already validated participants, including verifiers but excluding the parent."""
+    summary = {}
+    for key in ("input_tokens", "output_tokens", "model_requests", "tool_calls"):
+        values = [_token_count(worker.get(key)) for worker in workers]
+        summary[key] = sum(values) if values and None not in values else None
+    summary["cost_estimate"] = _combined_cost([worker["cost_estimate"] for worker in workers])
+    return summary
+
+
 def _subagent_summary(store, run, data_dir, parent_cost):
     """Keep ordinary metrics per run. A total requires a verified receipt for every participant."""
     tasks = getattr(store, "_task_service", None)
@@ -133,11 +152,7 @@ def _subagent_summary(store, run, data_dir, parent_cost):
         values = [_token_count(row.get(key)) for row in rows]
         if None not in values:
             summary[key] = sum(values)
-    if (prices and all(p["status"] == "estimated" and p["currency"] and p["amount"] is not None for p in prices)
-            and len({(p["currency"], p["pricing_version"]) for p in prices}) == 1):
-        total = sum((Decimal(p["amount"]) for p in prices), Decimal(0))
-        summary["cost_estimate"] = {"status": "estimated", "amount": format(total, "f"),
-                                    "currency": prices[0]["currency"]}
+    summary["cost_estimate"] = _combined_cost(prices)
     return summary
 
 
@@ -146,7 +161,7 @@ def wall_seconds(run, now=None):
     return round(max(0, end - run["created_at"]), 4)
 
 
-def participant_stats(store, rid, data_dir, now=None):
+def participant_stats(store, rid, data_dir, now=None, *, include_pricing_version=False):
     """Count wall time once. Human intervals can overlap when several requests are pending."""
     output = {"model_requests": None, "tool_calls": None, "input_tokens": None, "output_tokens": None,
               "waiting_seconds": None, "execution_seconds": None, "elapsed_seconds": None, "queued_seconds": None,
@@ -186,6 +201,8 @@ def participant_stats(store, rid, data_dir, now=None):
     if data_dir is not None:
         price = cost_estimate(store, run, data_dir)
         output["cost_estimate"] = {k: price[k] for k in ("status", "currency", "amount")}
+        if include_pricing_version:
+            output["cost_estimate"]["pricing_version"] = price.get("pricing_version")
     return output
 
 
