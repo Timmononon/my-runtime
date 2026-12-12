@@ -11,6 +11,7 @@ from pathlib import Path
 from aster.memory.auto_capture import contains_sensitive_text
 from aster.sandbox.policy import cap_sandbox
 from aster.state.store import TERMINAL, dumps
+from aster.tasks.workspaces import copy_relative
 
 _DOCS = {"document_extract", "pdf_to_text", "docx_to_text", "xlsx_to_text", "pptx_to_text"}
 _IMAGES = {"image_read", "pdf_read_pages"}
@@ -357,13 +358,15 @@ def _citation_gaps(answer, records, known_calls, grants):
 
 def handoff(worker):
     """No file grants, artifact handles or attachment-derived text in secondary handoffs."""
+    scope = ({"workspace_strategy": "isolated", "original_project_modified": False}
+             if worker.get("workspace_strategy") == "isolated" else {})
     if worker.get("attachments") or any(r.get("attachment_id") for r in worker["evidence"].get("records", [])):
-        return {"state": worker["state"], "untrusted": True, "answer": "",
+        return {**scope, "state": worker["state"], "untrusted": True, "answer": "",
                 "evidence": {"truncated": True, "attachment_content_withheld": True}}
     proof = bounded_evidence(worker["evidence"], 3000)
     proof["records"] = [{k: v for k, v in item.items() if k not in {"artifact_id", "download_path"}}
                         for item in proof.get("records", [])]
-    return {"state": worker["state"], "untrusted": True, "answer": safe_text(worker["answer"], 1200),
+    return {**scope, "state": worker["state"], "untrusted": True, "answer": safe_text(worker["answer"], 1200),
             "evidence": proof}
 
 
@@ -385,16 +388,47 @@ def _operations(family, key, entry):
     return (family, key, exact), denied
 
 
+def _command_outputs(entry, binding, worker, writes):
+    """Only successful isolated MXC commands can attest to changed, declared outputs."""
+    result = entry["result"]
+    data = result.get("data") or {}
+    outputs = data.get("declared_outputs")
+    if (binding.get("workspace_strategy") != "isolated" or result.get("outcome") != "known"
+            or entry["state"] not in {"committed", "checkpointed"} or entry["risk"] != "execute"
+            or type(data.get("pid")) is not int or data["pid"] <= 0 or data.get("exit_code") != 0
+            or not isinstance(data.get("sandbox"), dict) or data["sandbox"].get("backend") != "mxc"
+            or not isinstance(outputs, list) or len(outputs) > 24):
+        return
+    for output in outputs:
+        if not isinstance(output, dict):
+            continue
+        name, digest = output.get("path"), output.get("sha256")
+        old = output.get("before_sha256")
+        if (not name or _safe_path(name) != name or Path(name).is_absolute() or ".." in Path(name).parts
+                or not isinstance(digest, str) or not _HASH.fullmatch(digest)
+                or old == digest or "before_sha256" not in output
+                or old is not None and (not isinstance(old, str) or not _HASH.fullmatch(old))):
+            continue
+        key = _key(name, worker["cwd"])
+        if key in writes:
+            yield key, {"path": name, "sha256": digest}
+
+
 def worker_evidence(store, worker, binding, answer):
     """Derive evidence and unresolved obligations from this run in transcript order."""
+    def target(raw):
+        if binding.get("workspace_strategy") == "isolated":
+            return _key(copy_relative(raw, binding), worker["cwd"])
+        return _key(raw, binding["source_cwd"])
+
     # A workspace file and an attachment can have exactly the same basename.
     # Match only explicit grants, never names or containing directories.
     reads = {}
     for path in binding.get("required_reads", []):
         grant = _attachment(binding, path)
-        key = ("attachment", grant["attachment_id"]) if grant else _key(path, binding["source_cwd"])
+        key = ("attachment", grant["attachment_id"]) if grant else target(path)
         reads[key] = path
-    writes = {_key(p, binding["source_cwd"]): p for p in binding.get("required_writes", [])}
+    writes = {target(p): p for p in binding.get("required_writes", [])}
     seen_reads, seen_writes, pending, records, gaps, artifacts = set(), set(), {}, [], [], []
     known_calls = set()
     for index, entry in enumerate(_calls(store, worker)):
@@ -449,6 +483,11 @@ def worker_evidence(store, worker, binding, answer):
             rec["exit_code"] = code if type(code) is int else None
             if rec["exit_code"] not in (None, 0):
                 rec["status"] = "error" if status != "unknown" else status
+            if rec["status"] == "ok":
+                for target_key, output in _command_outputs(entry, binding, worker, writes):
+                    seen_writes.add(target_key)
+                    rec.setdefault("outputs", []).append(output)
+                    required = True
         if rec["status"] == "ok":
             if entry["id"]:
                 known_calls.update((cid, entry["id"]))

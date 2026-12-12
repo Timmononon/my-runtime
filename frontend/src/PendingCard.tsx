@@ -54,6 +54,7 @@ export default function PendingCard({
   subagentMode = "off",
   workflowsV3,
   subagentSandbox,
+  isolatedWorkspace,
   choices,
   followup,
   verify,
@@ -65,6 +66,7 @@ export default function PendingCard({
   subagentMode?: SubagentMode;
   workflowsV3?: boolean;
   subagentSandbox?: CommandSandbox;
+  isolatedWorkspace?: boolean;
   choices?: AssignmentChoices;
   followup?: boolean;
   verify?: boolean;
@@ -130,6 +132,9 @@ export default function PendingCard({
                 `Aster 希望调用 ${pending.payload.tool_name}。这次授权仅用于当前操作。`}
           </p>
           {delegation && <AssignmentLimit sandbox={subagentSandbox} />}
+          {delegation && isolatedWorkspace && subagentSandbox?.mode !== "read-only" && (
+            <p className="fine-print">执行型子任务使用独立副本。批准分工不会将副本中的修改写入原项目。</p>
+          )}
           {batch ? (
             <>
               <AssignmentCapacity {...scope} />

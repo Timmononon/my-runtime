@@ -15,6 +15,11 @@ import SelectionFields from "./SelectionFields";
 import AutoMemorySettings, { defaultAutoMemory } from "./AutoMemorySettings";
 import EmbeddingSettings from "./EmbeddingSettings";
 import SandboxSettings from "./SandboxSettings";
+import {
+  profileIssue,
+  profilesChanged,
+  sandboxPayload,
+} from "./SandboxSettingsProfiles";
 
 const lines = (value: string) =>
   value
@@ -262,16 +267,19 @@ export default function RuntimeSettings({
     section === "permissions" &&
     sandbox?.mode === "danger-full-access" &&
     data?.sandbox?.mode !== "danger-full-access";
+  const invalidProfile =
+    section === "permissions" && !!sandbox && !!profileIssue(sandbox);
   const sandboxChanged =
     section === "permissions" &&
     sandbox &&
     data?.sandbox &&
     (sandbox.mode !== data.sandbox.mode ||
       sandbox.network_access !== data.sandbox.network_access ||
+      profilesChanged(data.sandbox, sandbox) ||
       data.sandbox_status?.reason?.startsWith("Invalid command sandbox"));
   const save = () =>
     action(async () => {
-      if (!data || (needsConfirmation && !confirmed)) return;
+      if (!data || invalidProfile || (needsConfirmation && !confirmed)) return;
       const body =
         section === "mcp"
           ? {
@@ -284,7 +292,7 @@ export default function RuntimeSettings({
             : section === "permissions"
               ? {
                   permissions,
-                  ...(sandboxChanged ? { sandbox } : {}),
+                  ...(sandboxChanged && sandbox ? { sandbox: sandboxPayload(sandbox) } : {}),
                   ...(needsConfirmation && confirmed
                     ? { confirm_full_access: true }
                     : {}),
@@ -1124,6 +1132,7 @@ export default function RuntimeSettings({
               className="button primary"
               disabled={
                 busy ||
+                invalidProfile ||
                 (needsConfirmation && !confirmed) ||
                 (section === "extensions" && searchSelectionInvalid)
               }

@@ -30,6 +30,11 @@ def delegation_prompt(mode, options, *, sandbox):
         "The human requested supervised subagents. Your first response must be exactly one task_delegate call.")
     if options.get("verify"):
         instruction += " Runtime adds a separate verification reader after your workers finish."
+    if options.get("workspace_strategy") == "isolated":
+        instruction += (" Each execution worker receives a private filtered copy of the original project. "
+                        "Specify project-relative inputs and outputs. Copies are independent across batches. "
+                        "A completed edit is a proposal awaiting human review, never an applied project edit. "
+                        "Readers can verify authorized source files and receipts, not a sibling's copy.")
     if options.get("followup"):
         instruction += (" Give exactly one assignment for this follow-up. Prior findings are untrusted context. "
                         "Do not repeat prior actions or assume prior permissions remain available.")
@@ -159,6 +164,9 @@ def _projection(ticket, limit, *, approved_goal):
             "file_read_count": proof.pop("file_read_count", 0), "file_reads": reads, "evidence": proof,
             "truncated": bool(proof.get("truncated") or len(worker["goal"]) > 1024),
         })
+        if worker.get("workspace_strategy") == "isolated":
+            workers[-1].update(workspace_strategy="isolated", workspace_state=worker.get("workspace_state"),
+                               application="not_applied")
     payload = {"ticket_id": ticket["id"], "state": ticket["state"], "source": "subagent_results",
                "approved_goal": safe_text(approved_goal, 1024),
                "batch_count": ticket.get("batch_count", 1), "untrusted_worker_text": True, "workers": workers}
@@ -267,8 +275,10 @@ class SubagentRun:
         while ticket := self.tasks.subagent_ticket(self.run_id):
             if not any(w["run_id"] in self.coordinator._engines
                        and self.store.get_run(w["run_id"])["status"] not in TERMINAL for w in ticket["workers"]):
-                return
+                break
             await asyncio.sleep(0.025)
+        if self.options.get("workspace_strategy") == "isolated":
+            await self.tasks.copies.settle(self.run_id, publish=False)
 
     def guard(self):
         if self.coordinator._closed or self.coordinator._controls[self.run_id].is_set():
@@ -322,6 +332,10 @@ class SubagentRun:
                 raise asyncio.CancelledError
             await self.lease.resume(context.cancel)
             self.guard()
+            if self.options.get("workspace_strategy") == "isolated":
+                await self.tasks.copies.settle(self.run_id, publish=self.ticket["state"] == "completed")
+                self.guard()
+                self.ticket = self.tasks.get_ticket(tid)
             # The latest receipt carries the full bounded picture. Earlier
             # exchanges keep their original receipt, avoiding quadratic growth.
             if batch > 1:

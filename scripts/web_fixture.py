@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -104,6 +105,28 @@ class WorkbenchFixtureModel:
                     ModelTurn(tool_calls=[ToolCall("publish-checklist", "present_deliverable", {
                         "path": name, "title": "项目交付清单"})], usage=usage),
                     ModelTurn("已登记项目交付清单。", usage=usage)]
+        if not assignment and prompt == "更新项目周报并生成交付清单":
+            def review_copy(items, tools):
+                evidence = json.loads(next(item.content for item in reversed(items)
+                                           if item.role == "tool" and item.tool_call_id == "weekly"))
+                assert evidence["state"] == "completed"
+                return ModelTurn("周报和交付清单已在独立副本中准备好，请核对变更。")
+
+            return [ModelTurn(tool_calls=[ToolCall("weekly", "task_delegate", {
+                "title": "更新项目周报", "goal": prompt, "workers": [
+                    {"title": "周报整理", "role": "worker", "goal": "整理本周的交付文件",
+                     "required_writes": ["summary.md", "report.csv"]}]})]), review_copy]
+        if assignment.get("workspace_strategy") == "isolated" and prompt == "整理本周的交付文件":
+            return [
+                ModelTurn(tool_calls=[ToolCall("find-update", "tool_search", {"query": "select:file_write"})]),
+                ModelTurn(tool_calls=[ToolCall("report", "file_write", {
+                    "path": "report.csv", "content": "项目,状态\n文档审核,已完成\n接口验收,待复核\n"})]),
+                ModelTurn(tool_calls=[ToolCall("summary", "file_write", {
+                    "path": "summary.md", "mode": "overwrite",
+                    "expected_hash": hashlib.sha256("本周进度\n文档审核中\n".encode()).hexdigest(),
+                    "content": "本周进度\n文档审核已完成\n接口验收待复核\n"})]),
+                ModelTurn("更新了 summary.md 和 report.csv，待审查。"),
+            ]
         if not assignment and prompt == "核对 Project K 的两份交付时间并补查":
             def add_batch(items, tools):
                 assert [t.name for t in tools] == ["task_delegate"]

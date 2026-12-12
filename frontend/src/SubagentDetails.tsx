@@ -42,6 +42,7 @@ type Receipt = {
   matches?: { path: string; line: number; excerpt: string }[];
   pages?: number[];
   exit_code?: number;
+  outputs?: { path: string; sha256: string }[];
 };
 
 type UnknownExecution = { id: string; tool_name: string; tool_call_id: string };
@@ -221,6 +222,19 @@ function Evidence({ worker }: { worker: WorkerDetail }) {
     <div className="supervision-evidence">
       {worker.goal && <p className="supervision-goal">目标 · {worker.goal}</p>}
       <dl>
+        {worker.workspace_strategy && (
+          <>
+            <dt>工作区</dt>
+            <dd>{worker.workspace_strategy === "read-only"
+              ? "只读 · 独立目录"
+              : worker.workspace_strategy === "shared"
+                ? "共享工作区"
+                : "独立副本 · " + (worker.workspace_state === "sealed"
+                  ? "请在原对话的「本轮文件变更」中核对应用状态"
+                  : worker.workspace_state === "failed" || worker.workspace_state === "aborted"
+                    ? "未生成可应用的变更" : "不会自动写回项目")}</dd>
+          </>
+        )}
         {sandbox && (
           <>
             <dt>执行沙箱</dt>
@@ -323,6 +337,9 @@ function Evidence({ worker }: { worker: WorkerDetail }) {
                 <span>另有 {row.omitted_lines} 行未展示</span>
               )}
               {row.exit_code != null && <span>退出码 {row.exit_code}</span>}
+              {row.outputs?.map((output) => (
+                <code key={output.path}>副本产物 · <bdi>{output.path}</bdi> · SHA-256 {output.sha256}</code>
+              ))}
               {row.pages?.length ? (
                 <span>页码 {row.pages.join("、")}</span>
               ) : null}

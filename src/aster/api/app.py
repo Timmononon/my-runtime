@@ -50,7 +50,8 @@ MANAGEMENT_CAPABILITIES = ("management_v1", "mcp_health_v1", "automation_selecti
                            "task_triage_binary_v1", "github_tool_sources_v1", "task_worker_interactions_v1",
                            "feishu_cli_status_v1", "feishu_task_sources_v1", "execution_reconciliation_status_v1",
                            "desktop_workbench_v1", "subagents_v1", "command_sandbox_v1", "subagent_details_v1",
-                           "subagent_workflows_v2", "subagent_workflows_v3")
+                           "subagent_workflows_v2", "subagent_workflows_v3", "sandbox_profiles_v1",
+                           "isolated_workspaces_v1", "workspace_changes_v1")
 
 
 def _subagent_progress(coordinator, run, mode):
@@ -68,6 +69,10 @@ def _subagent_progress(coordinator, run, mode):
         if worker["role"] not in subagent_roles(mode):
             return None
         item = {key: worker[key] for key in ("id", "title", "role", "state", "session_id", "run_id")}
+        if worker.get("workspace_strategy") in ("shared", "isolated", "read-only"):
+            item["workspace_strategy"] = worker["workspace_strategy"]
+            if worker.get("workspace_state") in ("preparing", "ready", "sealed", "aborted", "failed"):
+                item["workspace_state"] = worker["workspace_state"]
         item["pending_requests"] = [
             {key: request[key] for key in ("id", "kind", "state", "payload")}
             for request in worker["pending_requests"]
@@ -195,6 +200,7 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
     app.state.coordinator = coordinator
     app.state.ui_auth = authentication
     from aster.api.browser_control import create_browser_control_router
+    from aster.api.changes import create_changes_router
     from aster.api.content import create_content_router
     from aster.api.customization import create_customization_router
     from aster.api.feishu import create_feishu_router
@@ -207,6 +213,7 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
     from aster.api.workbench import create_workbench_router
     app.include_router(create_content_router(coordinator))
     app.include_router(create_browser_control_router(coordinator))
+    app.include_router(create_changes_router(coordinator))
     app.include_router(create_customization_router(coordinator))
     app.include_router(create_management_router(coordinator))
     app.include_router(create_runtime_router(coordinator))
@@ -391,6 +398,7 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
                 "messages": coordinator.store.history_records(session_id), "plan": coordinator.store.get_plan(session_id),
                 "requires_reconciliation": coordinator.store.has_unresolved(session_id, include_live_dispatches=False),
                 "selection": coordinator.session_selection(session_id),
+                "change_runs": coordinator.changes.recorded_runs(session_id) if not binding else [],
                 "local_task": local_task, "subagent_turns": supervised_turns(coordinator.store, session_id),
                 "github_sources": {"count": len(github_sources), "enabled": sum(bool(item["enabled"]) for item in github_sources)}}
 
@@ -429,7 +437,9 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
             # assigned reader remains more restricted than an execution role.
             if sandbox := payload.get("snapshot", {}).get("sandbox"):
                 role = "worker" if "worker" in subagent_roles(mode) else "reader"
-                run["subagent_sandbox"] = cap_sandbox(sandbox, role=role)
+                ceiling = cap_sandbox(sandbox, role=role)
+                run["subagent_sandbox"] = {key: ceiling[key] for key in ("mode", "network_access", "profile")
+                                           if key in ceiling}
             if options := visible_options(payload):
                 run["subagent_options"] = options
                 run["subagent_choices"] = visible_choices(payload)

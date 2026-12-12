@@ -185,6 +185,8 @@ class Dispatcher:
             sandbox = context.services.get("sandbox")
             if sandbox and call.name in COMMANDS | WORKSPACE_WRITES:
                 request["sandbox"] = {"mode": sandbox.mode, "network_access": sandbox.network_access}
+                if sandbox.profile:
+                    request["sandbox"]["profile"] = sandbox.profile
             if steering(context):
                 return None, rejected("New user instructions arrived before approval", "steered")
             try:
@@ -350,7 +352,11 @@ class Dispatcher:
                 # The process supervisor revalidates the specific tool after
                 # native setup. This must also cover read-only parser workers.
                 child.services["sandbox_guard"] = partial(guard, call.name, launch=True)
-            return cached if cached is not None else await tool.execute(call.arguments, child)
+            if cached is not None:
+                return cached
+            if call.name in COMMANDS and (changes := child.services.get("changes")):
+                return await changes.command(child, lambda: tool.execute(call.arguments, child))
+            return await tool.execute(call.arguments, child)
 
         task = asyncio.create_task(invoke(), name=f"aster-tool-{call.id}")
         parent_cancel = asyncio.create_task(context.cancel.wait())

@@ -6,7 +6,8 @@ Aster 是面向 Windows 的本地 AI 助手，支持 DeepSeek 和 OpenAI 兼容�
 
 - 按项目管理对话，支持附件、历史搜索、分支和侧边聊天。
 - 从「＋ → 子智能体」为本轮选择[自动判断、只读审查或分工执行](docs/subagents.md)。可逐批审批、指定附件、启用独立复核，查看同级消息和各批结果。
-- 在 [Windows 命令沙箱](docs/windows-sandbox.md)中执行 PowerShell 和本地程序，也能读写文件、操作浏览器和提取文档。
+- 在 [Windows 命令沙箱](docs/windows-sandbox.md)中执行 PowerShell 和本地程序，给数据、代码和结果目录分别设置读写权限。
+- [执行型子任务](docs/subagents.md)可以在独立副本里工作。查看本轮文件差异后，选择应用副本变更或恢复已记录的项目修改。
 - 配置不同助手，通过 Skills 和 MCP 扩展能力。
 - 保存带来源的记忆，按需开启自动记忆和语义检索。
 - 创建自动化任务、分配 Worker，并连接 GitHub 跟进 Issue、PR 和 CI。

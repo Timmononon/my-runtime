@@ -74,6 +74,8 @@ export default function Conversation({
   onBranch,
   supervision,
   turns,
+  changeRuns,
+  onChanges,
   failedWorkerRun,
   report,
 }: {
@@ -85,12 +87,25 @@ export default function Conversation({
   onBranch?: (index: number) => void;
   supervision?: SupervisionLinks;
   turns?: SubagentTurn[];
+  changeRuns?: string[];
+  onChanges?: (runId: string) => void;
   failedWorkerRun?: string;
   report: (error: unknown) => void;
 }) {
   const groups = groupConversation(records),
     boundaries = branchBoundaries(records);
   const [boundaryMenu, setBoundaryMenu] = useState<string | null>(null);
+  // A steer can split one run across several assistant groups. Offer a review
+  // at its final group only and never on inherited messages from other sessions.
+  const recorded = new Set(changeRuns);
+  const changes = new Map<string, string>();
+  if (onChanges && recorded.size) {
+    for (const group of groups) {
+      if (group.role === "assistant" && group.runId && recorded.has(group.runId) &&
+          !group.records.some(({record}) => record.message.metadata.inherited_from_session))
+        changes.set(group.runId, group.id);
+    }
+  }
   const last = groups.at(-1),
     appendStream =
       !!stream && last?.role === "assistant" && last.runId === runId;
@@ -262,6 +277,12 @@ export default function Conversation({
               {!live && (
                 <div className="message-actions">
                   {finalText && !unverified && <CopyAnswer text={finalText} report={report} />}
+                  {group.runId && changes.get(group.runId) === group.id && (
+                    <Button size="sm" variant="ghost" onPress={() => group.runId && onChanges?.(group.runId)}>
+                      <Icon name="file" size={14} />
+                      本轮文件变更
+                    </Button>
+                  )}
                   {!readOnly && onBranch && boundaries.has(group.boundary) && (
                     <Button
                       size="sm"

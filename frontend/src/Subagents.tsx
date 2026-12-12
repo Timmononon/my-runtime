@@ -192,7 +192,8 @@ function MemberRow({
         <span className="subagent-symbol">
           <Icon name={statusIcons[worker.state] || "info"} size={13} />
         </span>
-        <span className="subagent-role">{worker.role === "reader" ? "只读" : "执行"}</span>
+        <span className="subagent-role">{worker.role === "reader" ? "只读" :
+          worker.workspace_strategy === "isolated" ? "独立副本" : "执行"}</span>
         <bdi>
           {batches > 1 && worker.batch && <small>第 {worker.batch} 批 · </small>}
           {worker.title}

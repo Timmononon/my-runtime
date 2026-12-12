@@ -61,6 +61,7 @@ import {
 } from "./Subagents";
 import { SUBAGENT_DETAILS, type SupervisionLinks } from "./SubagentDetails";
 import {
+  ISOLATED_WORKSPACES,
   SUBAGENT_WORKFLOWS,
   SUBAGENT_WORKFLOWS_V3,
   TurnSettings,
@@ -91,6 +92,7 @@ import {
 } from "./SessionLifecycle";
 import type { SessionAction } from "./SessionLifecycle";
 import { readSessionSnapshot } from "./sessionSnapshot";
+import WorkspaceChanges from "./WorkspaceChanges";
 import {
   findEmptyProjectSession,
   projectFeishuPresence,
@@ -203,6 +205,7 @@ export default function App() {
     [draftModes, setDraftModes] = useState<Record<string, SubagentMode>>({}),
     [draftOptions, setDraftOptions] = useState<Record<string, DraftOptions>>({}),
     [editingTurn, setEditingTurn] = useState<string | null>(null);
+  const [review, setReview] = useState<{session: string; run: string} | null>(null);
   const [view, setView] = useState("chat"),
     [taskFocus, setTaskFocus] = useState<string | null>(null),
     [githubFocus, setGithubFocus] = useState<string | null>(null),
@@ -361,9 +364,12 @@ export default function App() {
     options = submissionOptions(draftOptions[key]),
     sandboxMode = draftOptions[key]?.sandboxMode,
     hasSandbox = runtimeCapabilities.includes("command_sandbox_v1"),
+    supportsIsolation = runtimeCapabilities.includes(ISOLATED_WORKSPACES) &&
+      runtimeCapabilities.includes("workspace_changes_v1"),
     needsWorkflows = subagents === "auto" || !!options || !!sandboxMode,
     modeUnavailable = subagents !== "off" &&
-      (!supportsSubagents || (needsWorkflows && !workflows) || (!!sandboxMode && !hasSandbox)),
+      (!supportsSubagents || (needsWorkflows && !workflows) || (!!sandboxMode && !hasSandbox) ||
+       (!!options?.workspace_strategy && !supportsIsolation)),
     subagentTicket = supportsSubagents ? subagentTicketFor(run, selected) : null,
     supervised =
       run?.session_id === selected &&
@@ -1795,6 +1801,8 @@ export default function App() {
                 setDraftModes((old) => ({ ...old, [key]: mode }));
                 setDraftOptions((old) => ({ ...old, [key]: {
                   sandboxMode: old[key]?.sandboxMode,
+                  workspace_strategy: mode === "work" && worker.workspace_strategy === "isolated"
+                    ? "isolated" : undefined,
                   followup: {run_id: rid, worker_id: worker.id}, targetTitle: worker.title,
                 }}));
                 textarea.current?.focus({preventScroll:true});
@@ -2439,6 +2447,10 @@ export default function App() {
                         <Conversation
                           records={detail?.messages || []}
                           turns={detail?.subagent_turns}
+                          changeRuns={detail?.change_runs}
+                          onChanges={selected && selected === detail?.id && !localTask &&
+                            runtimeCapabilities.includes("workspace_changes_v1")
+                            ? (rid) => setReview({session: selected, run: rid}) : undefined}
                           failedWorkerRun={managedSubagent ? localTask?.failed_run_id : undefined}
                           supervision={supervisionLinks}
                           stream={stream}
@@ -2489,6 +2501,7 @@ export default function App() {
                             subagentMode={run.subagents}
                             workflowsV3={workflowsV3}
                             subagentSandbox={run.subagent_sandbox}
+                            isolatedWorkspace={run.subagent_options?.workspace_strategy === "isolated"}
                             choices={run.subagent_choices}
                             followup={!!run.subagent_options?.followup}
                             verify={run.subagent_options?.verify}
@@ -2819,7 +2832,8 @@ export default function App() {
                                 <span>{draftOptions[key]?.targetTitle
                                   ? `${subagents === "work" ? "继续执行" : "只读补查"} · ${draftOptions[key].targetTitle}`
                                   : `子智能体 · ${subagentLabels[subagents]}`}{sandboxMode === "read-only"
-                                    ? " · 只读上限" : sandboxMode || (options && !options.followup) ? " •" : ""}</span>
+                                    ? " · 只读上限" : options?.workspace_strategy === "isolated"
+                                      ? " · 独立副本" : sandboxMode || (options && !options.followup) ? " •" : ""}</span>
                                 <Icon name="down" size={12} />
                               </button>
                             ) : <span>子智能体 · {subagentLabels[subagents]}</span>}
@@ -3218,9 +3232,16 @@ export default function App() {
           ))}
         </div>
       </main>
+      {review && review.session === selected && detail?.id === selected && (
+        <WorkspaceChanges key={review.run} runId={review.run}
+          locked={writeLocked || closed || lifecycleBlocked || requiresReconciliation || !!localTask}
+          close={() => setReview(null)}
+          refresh={() => void refresh(review.session).catch(report)} />
+      )}
       {editingTurn === key && workflows && supportsSubagents && subagents !== "off" && !busy && (
         <TurnSettings mode={subagents} value={draftOptions[key] || {}} files={chosenFiles}
           workflowsV3={workflowsV3}
+          supportsIsolation={supportsIsolation}
           sandbox={hasSandbox ? globalSandbox : undefined}
           onClose={() => setEditingTurn(null)}
           onSave={(value) => {

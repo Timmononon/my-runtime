@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import math
 import os
@@ -156,6 +157,10 @@ class ProcessTool:
         except Exception:  # noqa: BLE001 - validators can echo command arguments and secret values
             return reject("Invalid command, environment, encoding or working directory", "validation")
         try:
+            before = {}
+            if policy.isolated_worker and (context.services.get("task_binding") or {}).get("required_writes"):
+                from aster.tasks.workspaces import output_hashes
+                before = await asyncio.to_thread(output_hashes, context)
             result = await self.supervisor.run(argv, cwd=cwd, artifact_dir=context.artifact_dir,
                                                cancel=context.cancel, env=environment,
                                                timeout=arguments.get("timeout", 60),
@@ -172,6 +177,12 @@ class ProcessTool:
                       or result.unknown or result.not_executed)
             uncertain = result.unknown or (result.pid and (result.cancelled or result.timed_out or result.error))
             outcome = "unknown" if uncertain else "not_executed" if result.not_executed else "known"
+            if before and not failed and not uncertain and result.pid:
+                after = await asyncio.to_thread(output_hashes, context)
+                data["declared_outputs"] = [
+                    {"path": name, "sha256": digest, "before_sha256": before[name]}
+                    for name, digest in after.items() if digest and name in before and digest != before[name]
+                ]
             return ToolResult(f"exit_code={result.exit_code}; elapsed={result.duration:.2f}s\n"
                               f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
                               + (f"\nerror: {result.error}" if result.error else ""), bool(failed),

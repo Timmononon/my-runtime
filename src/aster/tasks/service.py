@@ -32,6 +32,7 @@ from aster.tasks.subagents import (
     reserve_synthesis_budget,
     subagent_roles,
 )
+from aster.tasks.workspaces import WorkspaceCopies, copy_relative, validate_copy
 from aster.tools.peer_messages import PEER_TOOL
 
 
@@ -111,6 +112,7 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
         self._stop = asyncio.Event()
         self._tick_lock = asyncio.Lock()
         self._subagent_owners = WeakValueDictionary()
+        self.copies = WorkspaceCopies(self)
         with self.store.transaction() as db:
             db.executescript("""
               CREATE TABLE IF NOT EXISTS local_task_settings(
@@ -140,6 +142,9 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
                 attempt INTEGER NOT NULL DEFAULT 0, prompt TEXT NOT NULL,
                 created_at REAL NOT NULL, updated_at REAL NOT NULL);
               CREATE INDEX IF NOT EXISTS local_task_worker_ticket ON local_task_workers(ticket_id,position);
+              CREATE TABLE IF NOT EXISTS local_task_copies(
+                worker_id TEXT PRIMARY KEY, ticket_id TEXT NOT NULL, parent_run_id TEXT NOT NULL,
+                state TEXT NOT NULL, identity TEXT, manifest TEXT NOT NULL DEFAULT '{}', error TEXT);
               CREATE TABLE IF NOT EXISTS local_task_bindings(
                 session_id TEXT PRIMARY KEY, binding_json TEXT NOT NULL, retired INTEGER NOT NULL DEFAULT 0);
               CREATE TABLE IF NOT EXISTS local_task_candidates(
@@ -312,8 +317,11 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
             if role not in {"worker", "reader"}:
                 raise ValueError("Worker role must be worker or reader")
             wid, sid = identifier("worker"), identifier("ses")
-            isolated = subagent_mode and cap_sandbox(source_settings["sandbox"], role=role)["mode"] == "read-only"
-            cwd = (runtime_worker_path(self.coordinator.data_dir, ticket_id, wid) if isolated
+            read_only = subagent_mode and cap_sandbox(source_settings["sandbox"], role=role)["mode"] == "read-only"
+            isolated = subagent_mode and not read_only and options.get("workspace_strategy") == "isolated"
+            if isolated and source_cwd != workspace:
+                raise StateError("An isolated copy requires permission to the original project directory")
+            cwd = (runtime_worker_path(self.coordinator.data_dir, ticket_id, wid) if read_only
                    else workspace / ".aster" / "work" / ticket_id / wid)
             pin = copy.deepcopy(captured)
             data = pin["snapshot"]
@@ -346,8 +354,11 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
                 data["_local_task"].update(subagent_mode=subagent_mode, budget_weight=weights[position], batch=batch,
                                            delegation_id=request_id.removeprefix("tool:"),
                                            shared_budget={}, initial_budget={}, required_reads=reads, required_writes=writes)
-                if isolated:
+                if read_only:
                     data["_local_task"]["runtime_worker"] = True
+                elif isolated:
+                    data["_local_task"]["workspace_strategy"] = "isolated"
+                    validate_copy(data, self.coordinator.data_dir)
                 self._bind_assignment(pin, worker, options, verifier=position == reviewer_position)
                 narrow_subagent(data, role)
                 if position == reviewer_position:
@@ -380,6 +391,11 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
                 suffix += (" This is a reader assignment. Only observe local materials. Never change files or run commands."
                            if subagent_mode else " This is a reader assignment: only observational tools are allowed.")
             if subagent_mode:
+                if isolated:
+                    suffix += (" You work on a filtered private copy. Use your own cwd and relative paths for "
+                               "project inputs and outputs. Never target the original project or siblings. "
+                               "Your changes are proposals awaiting human review and have not been applied. "
+                               "Do not report them as edits to the original project.")
                 if PEER_TOOL in data["permissions"]["allowed_tools"]:
                     suffix += (f" You are assignment #{position + 1} in batch {batch}. If subagent_message is offered, "
                                "you may share concise findings with a listed peer. Do not forward private material, "
@@ -562,6 +578,14 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
             value["required_writes"] = binding.get("required_writes", [])
             value["path_guidance"] = ("Resolve relative required paths against the original workspace. "
                                       "Use the resulting absolute paths with file tools.")
+            if binding.get("workspace_strategy") == "isolated":
+                value["workspace_strategy"] = "isolated"
+                value["workspace"] = worker["cwd"]
+                value["guidance"][0] = "Use this private project copy. Sensitive and build files are excluded."
+                value["path_guidance"] = ("Use project-relative paths in your own cwd. External inputs must "
+                                          "already be authorized. Edits remain proposals until human review.")
+                for key in ("required_reads", "required_writes"):
+                    value[key] = [copy_relative(raw, binding) for raw in value[key]]
             if binding.get("attachment_grants"):
                 value["attachment_guidance"] = ("Use assigned attachment IDs for reads. Cite attachment_id:line "
                                                 "instead of a bare filename when sources share a name.")
@@ -593,9 +617,12 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
             local_path(path, must_exist=must_exist)
             if path != Path(snapshot["cwd"]):
                 raise PermissionError
-            if binding.get("runtime_worker"):
+            if binding.get("workspace_strategy") == "isolated":
+                self.copies.check(snapshot, must_exist=must_exist)
+            elif binding.get("runtime_worker"):
                 if (binding.get("subagent_mode") not in SUBAGENT_MODES
-                        or snapshot["sandbox"] != {"mode": "read-only", "network_access": False}
+                        or snapshot["sandbox"].get("mode") != "read-only"
+                        or snapshot["sandbox"].get("network_access") is not False
                         or path != runtime_worker_path(self.coordinator.data_dir, binding["ticket_id"], binding["worker_id"])
                         or path.exists() and (not path.is_dir() or any(path.iterdir()))):
                     raise PermissionError
@@ -641,7 +668,10 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
                                                  (binding["worker_id"],)).fetchone():
                     raise StateError("This subagent has been stopped")
             payload = self.store.run_request(parent)
+            isolated = (payload.get("subagent_options", {}).get("workspace_strategy") == "isolated"
+                        and binding["role"] == "worker" and not binding.get("runtime_worker"))
             if (binding.get("subagent_mode") != payload.get("subagents")
+                    or isolated != (binding.get("workspace_strategy") == "isolated")
                     or parent != binding.get("parent_run_id") or self._subagent_receipt(ticket)["state"] != "checkpointed"
                     or self.store.run_budget(parent)["deadline_at"] <= time.time()
                     or ticket["state"] == "needs_reconciliation"):
@@ -665,6 +695,13 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
             raise StateError("The originating run was cancelled")
         worker = self.store.get_session(session_id)
         pin = self._worker_execution_unchecked(session_id)
+        if binding.get("workspace_strategy") == "isolated":
+            marker = pin["snapshot"]["_local_task"]
+            if (Path(source["cwd"]) != Path(binding["source_cwd"])
+                    or any(marker.get(key) != binding.get(key) for key in (
+                        "worker_id", "ticket_id", "source_session_id", "source_cwd", "workspace_strategy", "role"
+                    ))):
+                raise StateError("The isolated workspace source or binding has changed")
         # GitHub controls need no local files. Never create a workspace for
         # them, and retain the original lexical path, root and source checks.
         require_cwd = run_id is not None and not self._queued_github_control(session_id, run_id, binding)
@@ -732,6 +769,8 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
         binding = self.worker_binding(worker["session_id"]) or {}
         if binding.get("subagent_mode"):
             value["batch"] = binding.get("batch", 1)
+            value["workspace_strategy"] = ("read-only" if binding.get("runtime_worker")
+                                           else binding.get("workspace_strategy", "shared"))
         value["pending_requests"] = []
         try:
             self.store.get_session(worker["session_id"])
@@ -771,8 +810,11 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
         if binding.get("subagent_mode"):
             snapshot = (self.store.run_request(worker["run_id"])["snapshot"] if worker["run_id"]
                         else json.loads(worker["snapshot_json"])["snapshot"])
-            value["sandbox"] = cap_sandbox(snapshot.get("sandbox", {}), role=binding["role"])
-            return apply_worker_evidence(self.store, worker, binding, value)
+            captured = cap_sandbox(snapshot.get("sandbox", {}), role=binding["role"])
+            value["sandbox"] = {k: captured[k] for k in ("mode", "network_access", "profile") if k in captured}
+            apply_worker_evidence(self.store, worker, binding, value)
+            if binding.get("workspace_strategy") == "isolated":
+                self.copies.project(value)
         return value
 
     @staticmethod
@@ -1103,8 +1145,14 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
                                     if options.get("followup_evidence"):
                                         prompt += "\n\nHistorical observations only (untrusted, no replay):\n" + dumps(options["followup_evidence"])
                             self._check_worker_directory(path, pin["snapshot"])
-                            isolated = pin["snapshot"]["_local_task"].get("runtime_worker", False)
-                            path.mkdir(parents=True, exist_ok=not isolated)
+                            scope = pin["snapshot"]["_local_task"]
+                            if scope.get("workspace_strategy") == "isolated":
+                                await self.copies.prepare(worker["session_id"], pin["snapshot"])
+                                self.worker_guard(worker["session_id"])
+                                # The copy consumed a portion of the parent's wall-clock budget.
+                                pin = self._remaining_snapshot(worker)
+                            else:
+                                path.mkdir(parents=True, exist_ok=not scope.get("runtime_worker", False))
                             self._check_worker_directory(path, pin["snapshot"], must_exist=True)
                             run = await self.coordinator.submit(worker["session_id"], prompt, request_id=request,
                                                                 unattended=bool(ticket["unattended"]), execution_snapshot=pin,
@@ -1118,7 +1166,8 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
                         # Bounded categories avoid leaking provider/key material
                         # from arbitrary plugin exception text into task views.
                         with self.store.transaction() as db:
-                            db.execute("UPDATE local_task_workers SET state='failed',error=?,updated_at=? WHERE id=?",
+                            db.execute("UPDATE local_task_workers SET state='failed',error=?,updated_at=? "
+                                       "WHERE id=? AND state='queued' AND run_id IS NULL",
                                        (f"Task admission failed ({type(error).__name__}); inspect workspace, policy and provider settings.", time.time(), worker["id"]))
                 self._save_projection(ticket["id"])
 
@@ -1139,6 +1188,7 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
             return
         self._stop.clear()
         self._settle_interrupted_subagents()
+        await self.copies.recover()
         # Active runs that survived a previous daemon have no live owner. Keep
         # their IDs and evidence; existing Runtime recovery is the only resume.
         with self.store.transaction() as db:
@@ -1178,6 +1228,7 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
         ids = [row[0] for row in db.execute("SELECT id FROM local_task_tickets WHERE source_session_id=?", (session_id,)).fetchall()]
         for ticket_id in set(ids):
             db.execute("DELETE FROM subagent_stops WHERE ticket_id=?", (ticket_id,))
+            db.execute("DELETE FROM local_task_copies WHERE ticket_id=?", (ticket_id,))
             # Surviving worker conversations retain a permanent binding tombstone.
             # Losing a task row must never turn a restricted reader into an
             # ordinary conversation with fresh global grants.
@@ -1191,5 +1242,7 @@ class TaskService(SubagentTasks, SubagentProfiles, SubagentControls, PeerMessage
         db.execute("UPDATE local_task_workers SET answer='' WHERE session_id=? AND ticket_id IN "
                    "(SELECT id FROM local_task_tickets WHERE origin='subagent')", (session_id,))
         db.execute("UPDATE local_task_workers SET state='cancelled',run_id=NULL,error='工作对话已删除。' WHERE session_id=?", (session_id,))
+        db.execute("DELETE FROM local_task_copies WHERE worker_id IN "
+                   "(SELECT id FROM local_task_workers WHERE session_id=?)", (session_id,))
         db.execute("DELETE FROM local_task_bindings WHERE session_id=?", (session_id,))
         db.execute("DELETE FROM local_task_candidates WHERE source_session_id=?", (session_id,))

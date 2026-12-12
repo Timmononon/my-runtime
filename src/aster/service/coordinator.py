@@ -34,7 +34,9 @@ from aster.sandbox.policy import (
     cap_sandbox,
     narrow_sandbox,
     runtime_worker_path,
+    sandbox_is_current,
 )
+from aster.sandbox.profiles import trusted_sandbox_roots
 from aster.service.subagents import CapacityLease, SubagentRun, delegation_prompt, settle_interrupted_parents
 from aster.state import SessionBusy, StateError, Store
 from aster.state.store import ACTIVE, TERMINAL, dumps, identifier
@@ -108,6 +110,8 @@ class RunCoordinator:
         self.data_dir = Path(data_dir).resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.store = Store(self.data_dir / "runtime.db")
+        from aster.changes import ChangeService
+        self.changes = ChangeService(self)
         self.credentials = credentials or CredentialStore(data_dir=self.data_dir)
         self.providers = ProviderProfiles(self.store, self.credentials,
             dns_fallback=lambda: read_yaml(self.data_dir / "config.yaml").get("http_dns_fallback", "google"))
@@ -386,7 +390,7 @@ class RunCoordinator:
         if task_binding and any(snapshot_binding.get(key) != task_binding.get(key)
                                 for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role",
                                             "subagent_mode", "runtime_worker", "batch", "delegation_id",
-                                            "attachment_grants")):
+                                            "workspace_strategy", "attachment_grants")):
             raise StateError("Task execution binding changed before submission")
         if task_binding:
             self.tasks.worker_guard(session_id)
@@ -496,12 +500,49 @@ class RunCoordinator:
         # Model loading authority is owned by operator settings, never project
         # overlays or model-supplied arguments. Keep the selected backend fixed.
         settings["embedding"] = global_settings.get("embedding", {})
-        trusted_roots = [Path(value).resolve() for value in global_settings.get("allowed_roots", [session["cwd"]])]
+        trusted_roots = trusted_sandbox_roots(global_settings, Path(session["cwd"]))
         proposed_roots = [Path(value).resolve() for value in settings.get("allowed_roots", trusted_roots)]
         if not proposed_roots or any(not any(root.is_relative_to(base) for base in trusted_roots) for root in proposed_roots):
             raise ConfigurationError("Agent/project allowed_roots may only narrow the trusted workspace roots")
         settings["allowed_roots"] = [str(root) for root in proposed_roots]
         return settings
+
+    def sandbox_for_changes(self, run_id: str) -> SandboxPolicy:
+        """Recheck a human file review against both the original and the live scope.
+
+        A review is never a host command. Even a full-access parent cannot use the
+        changes API to read Runtime state or edit outside its original file roots.
+        A change in directory policy invalidates the old review, not the other way
+        round. Ordinary read-only and network setting changes need no reindexing.
+        """
+        run = self.store.get_run(run_id)
+        payload = self.store.run_request(run_id)
+        session = self.store.get_session(run["session_id"])
+        try:
+            original = payload["snapshot"]
+            cwd = Path(session["cwd"])
+            if (original.get("_local_task") or self.tasks.worker_binding(session["id"])
+                    or Path(original["cwd"]) != cwd or cwd.resolve() != cwd
+                    or payload["agent_id"] != session["agent_id"]
+                    or payload["project_id"] != session["project_id"]):
+                raise PermissionError
+            live = self._scope_settings(load_config(
+                self.data_dir, agent_id=session["agent_id"], project_id=session["project_id"],
+                cwd=cwd, include_instructions=False,
+            ), session)
+            roots = tuple(Path(root) for root in original["allowed_roots"])
+            if not roots or any(root.resolve() != root or not any(root.is_relative_to(base)
+                                for base in live["allowed_roots"]) for root in roots):
+                raise PermissionError
+            captured = cap_sandbox(original["sandbox"], unattended=True)
+            current = cap_sandbox(live["sandbox"], unattended=True)
+            if current["mode"] == "read-only":
+                captured = narrow_sandbox(captured, {"mode": "read-only"})
+            if not sandbox_is_current(captured, current):
+                raise PermissionError
+            return SandboxPolicy(**captured, data_dir=self.data_dir, roots=roots, workspace=cwd)
+        except (ConfigurationError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+            raise PermissionError("The original workspace authority cannot be verified") from None
 
     def _sandbox_for_run(self, settings, payload, binding, session, run_id):
         """Bind a command policy and a revocation check for admission and process launch."""
@@ -511,6 +552,13 @@ class RunCoordinator:
         worker_dir = Path(session["cwd"]) if binding else None
         scope_cwd = Path(binding["source_cwd"] if binding else session["cwd"])
         runtime_worker = bool(binding and binding.get("runtime_worker"))
+        isolated_worker = bool(binding and binding.get("workspace_strategy") == "isolated")
+        if isolated_worker:
+            expected = scope_cwd / ".aster" / "work" / binding["ticket_id"] / binding["worker_id"]
+            if (not binding.get("subagent_mode") or runtime_worker or role != "worker"
+                    or worker_dir != expected or Path(settings["cwd"]) != expected
+                    or expected.resolve() != expected):
+                raise StateError("The isolated workspace does not match this assignment")
         if runtime_worker:
             # An isolated read-only cwd carries no workspace authority. Its
             # identity must match this assignment even beside a valid sibling.
@@ -519,7 +567,8 @@ class RunCoordinator:
                     or owned != worker_dir or owned != Path(settings["cwd"]) or owned.resolve() != owned):
                 raise StateError("The read-only Worker directory does not match this assignment")
         policy = SandboxPolicy(**captured, data_dir=self.data_dir, roots=roots,
-                               worker_dir=worker_dir, workspace=scope_cwd, runtime_worker=runtime_worker)
+                               worker_dir=worker_dir, workspace=scope_cwd, runtime_worker=runtime_worker,
+                               isolated_worker=isolated_worker)
         agents = {session["agent_id"]}
         if binding:
             agents.add(binding["source_agent_id"])
@@ -535,7 +584,7 @@ class RunCoordinator:
                     latest = load_config(self.data_dir, agent_id=agent_id, project_id=session["project_id"],
                                          cwd=scope_cwd, include_instructions=False)
                     current = self._scope_settings(latest, {"cwd": scope_cwd})
-                    if (narrow_sandbox(captured, current["sandbox"]) != captured
+                    if (not sandbox_is_current(captured, current["sandbox"])
                             or settings.get("hooks", []) != current.get("hooks", [])
                             or any(root.resolve() != root or not any(root.is_relative_to(base)
                                    for base in current["allowed_roots"]) for root in roots)
@@ -655,7 +704,7 @@ class RunCoordinator:
         if bool(task_binding) != bool(marker) or (task_binding and any(
                 marker.get(key) != task_binding.get(key)
                 for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role", "subagent_mode",
-                            "initial_budget", "shared_budget", "is_verifier", "runtime_worker",
+                            "initial_budget", "shared_budget", "is_verifier", "runtime_worker", "workspace_strategy",
                             "batch", "delegation_id", "attachment_grants"))):
             raise StateError("Captured task binding no longer matches its Worker")
         if task_binding:
@@ -700,7 +749,7 @@ class RunCoordinator:
         except (ValueError, TypeError):
             auto_memory_config = {"enabled": False}
         services = {**(self.factory.services if self.factory else {}), "store": self.store, "coordinator": self,
-                    "sandbox": sandbox, "sandbox_guard": sandbox_guard,
+                    "sandbox": sandbox, "sandbox_guard": sandbox_guard, "changes": self.changes,
                     "skill_scope": scope, "memory": memory, "questions": None if payload["unattended"] else self.questions, "registry": registry,
                     "unattended": payload["unattended"], "agent_id": payload["agent_id"], "project_id": payload["project_id"],
                     "allowed_roots": [Path(value).resolve() for value in settings.get("allowed_roots", [settings["cwd"]])],
@@ -745,7 +794,10 @@ class RunCoordinator:
                 registry.register(tool)
         resources = [] if resources is None else resources
         supervised_reader = task_binding and task_binding.get("subagent_mode") and task_binding["role"] == "reader"
-        if not context_only and not supervised_reader and (settings.get("mcp_servers") or self._mcp_clients):
+        if sandbox.isolated_worker and settings.get("hooks"):
+            raise ConfigurationError("Isolated workers cannot run host Hooks")
+        if (not context_only and not supervised_reader and not sandbox.isolated_worker
+                and (settings.get("mcp_servers") or self._mcp_clients)):
             client = await self._mcp_client_for(settings, scope=(payload["agent_id"], payload["project_id"], settings["cwd"]))
             try:
                 mcp_tools = await client.list_tools(admission=True)
@@ -815,7 +867,7 @@ class RunCoordinator:
                 policy.always_ask.add("task_delegate")
         if (mode in ("off", "auto") and not context_only and any(spec.name in COMMANDS | WORKSPACE_WRITES and spec.name not in denied
                 and scope.check_tool(spec.name) for spec in registry.specs())):
-            services["sandbox_guidance"] = sandbox.guidance()
+            services["sandbox_guidance"] = sandbox.guidance(sandbox_guard)
         run_config = self._run_config(settings)
         if task_binding and task_binding.get("subagent_mode") and task_binding.get("shared_budget"):
             # Preserve the nominal share in the immutable snapshot. The live

@@ -54,6 +54,8 @@ def parser():
                           "Auto and work allow execution roles under the existing permissions and sandbox.")
     run.add_argument("--edit-plan", action="store_true", help="Require review even for preauthorized delegation")
     run.add_argument("--verify", action="store_true", help="Add a separate reader to check completed assignments")
+    run.add_argument("--workspace-strategy", choices=("shared", "isolated"),
+                     help="Run writable subagents in the project or independent copies reviewed in the workbench")
     run.add_argument("--profile", action="append", default=[], metavar="ID", help="Offer a selected subagent profile")
     run.add_argument("--share-attachment", action="append", default=[], metavar="ID",
                      help="Allow sharing this turn's --attachment ID with an assigned subagent")
@@ -179,6 +181,10 @@ class SensitivePrompt(RuntimeError):
 def _subagent_flags(args):
     values = {k: v for k, v in {"edit_plan": args.edit_plan, "verify": args.verify,
                                  "profiles": args.profile, "share_attachments": args.share_attachment}.items() if v}
+    if strategy := getattr(args, "workspace_strategy", None):
+        if args.subagents not in ("auto", "work"):
+            raise ValueError("--workspace-strategy requires --subagents auto or work")
+        values["workspace_strategy"] = strategy
     if args.followup:
         values["followup"] = {"run_id": args.followup[0], "worker_id": args.followup[1]}
     if values and not args.subagents:
@@ -364,10 +370,12 @@ async def _local_work(args, coordinator):
     sid = args.session or coordinator.create_session(args.cwd or Path.cwd(), agent_id=args.agent, project_id=args.project)["id"]
     if (args.subagents or args.sandbox_mode) and args.session:
         previous = coordinator.store.list_runs(sid, statuses=(*ACTIVE, "queued"))
+        queued = coordinator.store.run_request(previous[0]["id"]) if len(previous) == 1 else {}
         if previous and not (len(previous) == 1 and previous[0]["status"] == "queued" and args.request_id
                              and previous[0]["request_id"] == args.request_id
-                             and coordinator.store.run_request(previous[0]["id"]).get("subagents") == args.subagents
-                             and coordinator.store.run_request(previous[0]["id"]).get("sandbox_mode") == args.sandbox_mode):
+                             and queued.get("subagents") == args.subagents
+                             and queued.get("requested_subagent_options", {}) == options.get("subagent_options", {})
+                             and queued.get("sandbox_mode") == args.sandbox_mode):
             raise RuntimeError("Resolve the existing active or queued request in this session before starting a scoped run")
     attachment_ids = list(args.attachment)
     for path in args.attach:
@@ -508,6 +516,9 @@ async def _remote_work(args, status):
                     raise RuntimeError("The running daemon does not support subagents")
                 if (options or mode == "auto") and not {"subagent_workflows_v2", "subagent_workflows_v3"}.intersection(capabilities):
                     raise RuntimeError("The running daemon does not support advanced subagent options")
+                if getattr(args, "workspace_strategy", None) and not {
+                        "isolated_workspaces_v1", "workspace_changes_v1"}.issubset(capabilities):
+                    raise RuntimeError("The running daemon does not support --workspace-strategy. Update it first.")
             sid = args.session or (await request("POST", "/sessions", json={"cwd": str(args.cwd or Path.cwd()),
                       "agent_id": args.agent, "project_id": args.project}))["id"]
             attachment_ids = list(args.attachment)

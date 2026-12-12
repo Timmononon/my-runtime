@@ -6,6 +6,12 @@ import SandboxSettings, {
   selectSandboxMode,
 } from "./SandboxSettings";
 import type { CommandSandbox } from "./types";
+import {
+  profileIssue,
+  profilesChanged,
+  sandboxPayload,
+  withTemplate,
+} from "./SandboxSettingsProfiles";
 
 const offline: CommandSandbox = {
   mode: "workspace-write",
@@ -17,6 +23,74 @@ const full: CommandSandbox = {
 };
 
 describe("command sandbox", () => {
+  it("keeps registry drafts separate from the selected scope", () => {
+    const research = withTemplate(offline, "科研分析");
+    const next = withTemplate(research, "科研分析");
+    expect(research.profile).toBe("科研分析");
+    expect(next.profile).toBe("科研分析 2");
+    expect(Object.keys(research.profiles!)).toEqual(["科研分析"]);
+    expect(sandboxSummary(research)).toContain("科研分析");
+    expect(withTemplate(full, "科研分析")).toBe(full);
+    expect(selectSandboxMode(next, "read-only").profile).toBe(next.profile);
+    const unrestricted = selectSandboxMode(next, "danger-full-access");
+    expect(unrestricted.profiles).toEqual(next.profiles);
+    expect(unrestricted.profile).toBeUndefined();
+    expect(profilesChanged(next, unrestricted)).toBe(true);
+    expect(profilesChanged(research, sandboxPayload(research))).toBe(false);
+  });
+
+  it("requires valid and unambiguous local directory rules before saving", () => {
+    const sample = withTemplate(offline, "自定义");
+    const edited = (read_write: string[], deny: string[]) => ({
+      ...sample,
+      profiles: { 自定义: { read_only: ["."], read_write, deny } },
+    });
+    expect(profileIssue(edited(["code"], ["CODE"]))).toContain("一次");
+    expect(profileIssue(edited(["private/data"], ["private"]))).toContain(
+      "子目录",
+    );
+    for (const raw of [
+      "../input",
+      "C:output",
+      "\\\\server\\share",
+      "D:\\",
+      "code*",
+    ])
+      expect(profileIssue(edited([raw], []))).toBeTruthy();
+    const valid = edited(
+      ["data/结果", "D:\\Research\\Data", ""],
+      ["private", ""],
+    );
+    expect(profileIssue(valid)).toBe("");
+    expect(sandboxPayload(valid).profiles?.自定义.read_write).toEqual([
+      "data/结果",
+      "D:\\Research\\Data",
+    ]);
+    expect(profilesChanged(sample, valid)).toBe(true);
+  });
+
+  it("shows that a directory profile is global and a read-only ceiling wins", () => {
+    const readOnly = selectSandboxMode(
+      withTemplate(offline, "文档处理"),
+      "read-only",
+    );
+    const html = renderToStaticMarkup(
+      <SandboxSettings
+        saved={offline}
+        draft={readOnly}
+        confirmed={false}
+        busy={false}
+        onChange={() => {}}
+        onConfirm={() => {}}
+      />,
+    );
+    expect(html).toContain("工作区默认只读");
+    expect(html).toContain("禁止访问优先");
+    expect(html).toContain("方案中的读写目录也只能读取");
+    expect(html).toContain("方案对所有项目生效");
+    expect(html).toContain("修改未保存");
+  });
+
   it("resets implicit network access on leaving full access", () => {
     expect(selectSandboxMode(offline, "danger-full-access")).toEqual(full);
     expect(selectSandboxMode(full, "workspace-write")).toEqual(offline);

@@ -17,7 +17,8 @@ from aster.customization.transactions import commit_agent_pair, recover_manageme
 from aster.mcp import MCPServerConfig
 from aster.platform.filesystem import FileLock, atomic_write
 from aster.providers.profiles import endpoint_url
-from aster.sandbox import normalize_sandbox, sandbox_status
+from aster.sandbox import sandbox_status
+from aster.sandbox.profiles import operator_sandbox, validate_profile_targets
 from aster.state import StateError
 
 PERMISSION_KEYS = ("allowed_tools", "denied_tools", "ask_tools", "auto_approve_tools")
@@ -283,18 +284,23 @@ class ManagementService:
                         if not isinstance(value, dict) or not value:
                             raise ManagementValidation()
                         try:
-                            previous = normalize_sandbox(before.get(key, {}))
+                            previous = operator_sandbox(before.get(key, {}))
                         except ValueError:
                             # Repair an invalid hand-written file only with an explicit mode.
                             if "mode" not in value:
                                 raise ManagementValidation() from None
-                            previous = normalize_sandbox({})
+                            previous = operator_sandbox({})
                         if "mode" not in value:
-                            value = {**previous, **value}
-                        value = normalize_sandbox(value)
+                            value = {"mode": previous["mode"], "network_access": previous["network_access"], **value}
+                        if "profiles" not in value and "filesystem" not in value:
+                            # Older forms saving a mode must not silently drop a
+                            # profile. Send the registry to replace or deselect it.
+                            value = {**{k: previous[k] for k in ("profile", "profiles") if k in previous}, **value}
+                        value = operator_sandbox(value)
                         if (value["mode"] == "danger-full-access"
                                 and previous["mode"] != value["mode"] and not confirm_full_access):
                             raise ManagementValidation()
+                        validate_profile_targets({**before, "sandbox": value}, self.root)
                     elif key == "mcp_servers":
                         value = self._mcp(value, before.get(key, []))
                     elif key == "hooks":
@@ -468,9 +474,9 @@ class ManagementService:
         auto_memory = validate_auto_memory_config(data.get("auto_memory", {}))
         status = sandbox_status()
         try:
-            sandbox = normalize_sandbox(data.get("sandbox", {}))
+            sandbox = operator_sandbox(data.get("sandbox", {}))
         except ValueError:
-            sandbox = normalize_sandbox({"mode": "read-only"})
+            sandbox = operator_sandbox({"mode": "read-only"})
             status.update(available=False, reason="Invalid command sandbox configuration. Save a valid mode.")
         return {"schema_version": 1, "revision": revision, "agents": agents, "mcp_servers": servers,
                 "sandbox": sandbox, "sandbox_status": status,

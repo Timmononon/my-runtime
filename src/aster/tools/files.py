@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fnmatch
+import hashlib
 import json
 import os
 import stat
@@ -251,7 +253,20 @@ class FileTool:
                 if ctx.cancel.is_set():
                     return ToolResult("Cancelled before commit", True, "cancelled")
                 scoped_path(str(path), ctx, write=True)
-                atomic_write(path, content.encode(encoding))
+                payload = content.encode(encoding)
+                changes = ctx.services.get("changes")
+                with (changes.file_checkpoint(ctx, path, args.get("expected_hash"), payload)
+                      if changes else contextlib.nullcontext()) as acknowledged:
+                    if ctx.cancel.is_set():
+                        return ToolResult("Cancelled before commit", True, "cancelled", "not_executed")
+                    if guard := ctx.services.get("sandbox_guard"):
+                        guard()
+                    scoped_path(str(path), ctx, write=True)
+                    if path.exists() != exists or exists and digest(path) != args["expected_hash"]:
+                        raise ValueError("File changed during preparation; read again before editing")
+                    atomic_write(path, payload)
+                    if acknowledged:
+                        acknowledged()
             return ToolResult(f"Saved {path}", data={"path": str(path), "sha256": digest(path),
                                                     "bytes": path.stat().st_size})
         if action.startswith("archive_"):
@@ -260,6 +275,7 @@ class FileTool:
 
     def _archive(self, path, args, ctx):
         archive = zipfile.ZipFile(path) if zipfile.is_zipfile(path) else tarfile.open(path, "r:*")  # noqa: SIM115 - shared finally closes both adapters
+        created = []
         try:
             is_zip = isinstance(archive, zipfile.ZipFile)
             members = archive.infolist() if is_zip else archive.getmembers()
@@ -320,19 +336,25 @@ class FileTool:
                         continue
                     target.parent.mkdir(parents=True, exist_ok=True)
                     source = archive.open(entry) if is_zip else archive.extractfile(entry)
+                    fingerprint = hashlib.sha256()
                     with source, target.open("xb") as output:
+                        created.append((target, None))
                         remaining = row["size"]
                         while block := source.read(min(65536, remaining + 1)):
                             remaining -= len(block)
                             if remaining < 0:
                                 raise ValueError("Archive expanded beyond declared size")
                             output.write(block)
+                            fingerprint.update(block)
+                    created[-1] = (target, fingerprint.hexdigest())
                 return ToolResult(f"Extracted {len(rows)} members to {destination}",
                                   data={"destination": str(destination), "members": len(rows)})
             except Exception as exc:  # noqa: BLE001 - report retained partial extraction
                 return ToolResult(f"Partial extraction at {destination}: {exc}", True, "io")
         finally:
             archive.close()
+            if created and (changes := ctx.services.get("changes")):
+                changes.extracted(ctx, created)
 
 
 def build_file_tools() -> list[FileTool]:

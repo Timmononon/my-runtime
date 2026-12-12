@@ -123,6 +123,7 @@ def _grants(policy: SandboxPolicy) -> tuple[Path, ...]:
             parts = base.relative_to(data).parts
             # Runtime-owned subtrees must never be re-granted by a child rule.
             if (not parts or parts[0].casefold() in _STATE or parts[0].startswith(".")
+                    or policy.directories and not base.is_relative_to(policy.workspace)
                     or (data.name.casefold() == ".aster" and parts[0].casefold() == "work")):
                 raise PermissionError("The Aster data directory cannot be a sandbox workspace")
         if (base == base.parent or Path.home().is_relative_to(base) or _protected(parts, write=True)
@@ -131,11 +132,59 @@ def _grants(policy: SandboxPolicy) -> tuple[Path, ...]:
     return tuple(roots)
 
 
+@lru_cache(maxsize=128)
+def _bindings(policy: SandboxPolicy) -> tuple[tuple[Path, str], ...]:
+    """Lexical rules only. Never cache the result of a filesystem probe."""
+    return policy.directories.bind(policy.workspace) if policy.directories else ()
+
+
+def _access(policy: SandboxPolicy, path: Path) -> str:
+    """One rule evaluation for file tools and MXC, including the isolated copy."""
+    original = path
+    if not policy.runtime_worker and policy.worker_dir and path.is_relative_to(policy.worker_dir):
+        original = (policy.workspace or policy.worker_dir.parents[3]) / path.relative_to(policy.worker_dir)
+    elif policy.isolated_worker and path.is_relative_to(policy.workspace):
+        return "deny"
+    access = "read_write"
+    if policy.directories:
+        access = next((level for target, level in _bindings(policy) if original.is_relative_to(target)),
+                      "read_only")
+    if access == "read_write" and (policy.mode == "read-only"
+                                  or policy.isolated_worker and not path.is_relative_to(policy.worker_dir)):
+        return "read_only"
+    return access
+
+
 def _empty_worker_directory(policy: SandboxPolicy) -> Path:
     directory = local_path(policy.worker_dir)
     if not directory.is_dir() or any(directory.iterdir()):
         raise PermissionError("Read-only Worker requires its original empty directory")
     return directory
+
+
+def workspace_scope(policy: SandboxPolicy, path: Path, *, write: bool) -> Path:
+    """Return the containing grant after lexical checks. This alone never authorizes I/O.
+
+    Use workspace_path unless an already-validated directory and a checked OS
+    file handle separately establish the live identity of each scanned child.
+    """
+    if write and policy.mode != "workspace-write":
+        raise PermissionError("The sandbox is read-only")
+    if not path.is_absolute():
+        raise PermissionError("An absolute workspace path is required")
+    validate_name(str(path))
+    grants = [root for root in _grants(policy) if path.is_relative_to(root)]
+    if not grants:
+        raise PermissionError("Path is outside allowed roots")
+    access = _access(policy, path)
+    if access == "deny" or write and access != "read_write":
+        raise PermissionError("The sandbox does not grant this directory operation")
+    root = max(grants, key=lambda item: len(item.parts))
+    if ((path.is_relative_to(policy.data_dir) and not root.is_relative_to(policy.data_dir))
+            or _protected(path.relative_to(root).parts, write=write)
+            or write and any(path.is_relative_to(folder) for folder in _RUNTIME)):
+        raise PermissionError("Sandbox access to protected metadata is prohibited")
+    return root
 
 
 def workspace_path(policy: SandboxPolicy, raw: str, cwd: Path, *, must_exist: bool, write: bool) -> Path:
@@ -146,28 +195,47 @@ def workspace_path(policy: SandboxPolicy, raw: str, cwd: Path, *, must_exist: bo
     path = Path(raw).expanduser()
     if not path.is_absolute():
         path = cwd / path
-    grants = [root for root in _grants(policy) if path.is_relative_to(root)]
     if policy.runtime_worker and path.is_relative_to(policy.worker_dir):
+        _grants(policy)
         if path != policy.worker_dir:
             raise PermissionError("Read-only Worker directory contents are not a workspace grant")
         return _empty_worker_directory(policy)
-    if not grants:
-        raise PermissionError("Path is outside allowed roots")
-    root = max(grants, key=lambda item: len(item.parts))
-    if ((path.is_relative_to(policy.data_dir) and not root.is_relative_to(policy.data_dir))
-            or _protected(path.relative_to(root).parts, write=write)
-            or write and any(path.is_relative_to(folder) for folder in _RUNTIME)):
-        raise PermissionError("Sandbox access to protected metadata is prohibited")
+    root = workspace_scope(policy, path, write=write)
     checked = local_path(path, must_exist=must_exist)
     if not root.is_dir():
         raise PermissionError("Sandbox workspace roots must be directories")
+    if write and policy.directories:
+        # File tools can create parents. A grant for results/run must not
+        # authorize creating a missing, read-only results ancestor.
+        parent = checked.parent
+        while parent.is_relative_to(root) and not parent.exists():
+            if _access(policy, parent) != "read_write":
+                raise PermissionError("A missing parent directory is outside the writable scope")
+            parent = parent.parent
     return checked
 
 
 def attachment_path(data_dir: Path, cwd: Path, raw: str) -> Path:
     """Validate a human-selected attachment before copying it into the artifact store."""
+    from aster.config import read_yaml
+
+    from .policy import cap_sandbox
+    from .profiles import operator_sandbox
+
     validate_name(raw)
     path = cwd / raw
+    # from-path can narrow an existing cwd grant, never import external
+    # profile roots. Explicit byte uploads remain a separate operator action.
+    try:
+        config = read_yaml(local_path(data_dir / "config.yaml", must_exist=False))
+        sandbox = operator_sandbox(config.get("sandbox", {}))
+    except Exception:  # noqa: BLE001 - invalid YAML and settings must never be echoed
+        raise PermissionError("Cannot verify the active directory profile") from None
+    if sandbox.get("profile"):
+        policy = SandboxPolicy(**cap_sandbox(sandbox, role="reader"), data_dir=data_dir,
+                               roots=(cwd,), workspace=cwd)
+        if _access(policy, path) == "deny":
+            raise PermissionError("The sandbox does not grant this attachment")
     root = cwd
     if cwd == data_dir:
         # Some legacy sessions used the Runtime home as their working directory.
@@ -192,6 +260,17 @@ def attachment_path(data_dir: Path, cwd: Path, raw: str) -> Path:
     return path
 
 
+def _profile_paths(policy: SandboxPolicy, grants: tuple[Path, ...]):
+    """Map directory cuts into existing grants. Never add a new workspace root."""
+    for path, level in _bindings(policy):
+        if level != "deny" and not any(path.is_relative_to(root) for root in grants):
+            continue
+        if not policy.isolated_worker or not path.is_relative_to(policy.workspace):
+            yield path
+        if (policy.worker_dir and not policy.runtime_worker and path.is_relative_to(policy.workspace)):
+            yield policy.worker_dir / path.relative_to(policy.workspace)
+
+
 def filesystem_rules(policy: SandboxPolicy) -> dict[str, list[str]]:
     """Build Windows BaseContainer path rules from trusted roots, never command arguments."""
     grants = _grants(policy)
@@ -202,25 +281,54 @@ def filesystem_rules(policy: SandboxPolicy) -> dict[str, list[str]]:
     # known sensitive aliases, without recursively crawling a user workspace.
     for name in ("credentials.yaml", "config.yaml", "runtime.db", "runtime.db-wal"):
         local_path(data / name, must_exist=False)
-    projects = set(grants)
+    projects = set()
     if policy.runtime_worker:
         # More-specific MXC path rules override the broad Runtime home deny.
         # Never grant its parent, which can contain other active assignments.
         readonly.add(_empty_worker_directory(policy))
+    elif policy.isolated_worker:
+        # Grant the exact copy under the denied source. Do not emit narrower
+        # project grants that re-open the original tree or a sibling's copy.
+        denied.add(local_path(policy.workspace))
     elif policy.worker_dir is not None:
         projects.add(policy.worker_dir.parents[3])
-    if policy.workspace is not None and any(policy.workspace.is_relative_to(root) for root in grants):
+    if (not policy.isolated_worker and policy.workspace is not None
+            and any(policy.workspace.is_relative_to(root) for root in grants)):
         projects.add(workspace_path(policy, str(policy.workspace), policy.workspace,
                                     must_exist=True, write=False))
     for root in grants:
         if not local_path(root).is_dir():
             raise PermissionError("Sandbox workspace roots must be directories")
-        (writable if policy.mode == "workspace-write" else readonly).add(root)
         for folder in _RUNTIME:
-            if folder.is_relative_to(root):
+            if folder.is_relative_to(root) and _access(policy, folder) != "deny":
                 if folder.is_relative_to(data):
                     raise PermissionError("A trusted runtime overlaps the protected data directory")
                 readonly.add(folder)
+    for path in set(grants).union(_profile_paths(policy, grants)):
+        access = _access(policy, path)
+        local_path(path, must_exist=False)
+        if not path.exists():
+            # PSEC accepts a missing leaf, not a missing parent. Never grant
+            # a non-existent parent. Until the next launch, conservatively
+            # protect the first missing component of a restricted subtree.
+            if access != "read_write":
+                while not path.parent.exists() and path.parent != path:
+                    path = path.parent
+                (denied if access == "deny" else readonly).add(path)
+            continue
+        if access == "deny":
+            denied.add(path)
+            continue
+        if (path.is_relative_to(data) and not any(path.is_relative_to(root) and root.is_relative_to(data)
+                                                  for root in grants)):
+            raise PermissionError("Sandbox profile overlaps private Runtime data")
+        if access == "read_write" and any(path.is_relative_to(folder) for folder in _RUNTIME):
+            raise PermissionError("A sandbox profile cannot make Runtime code writable")
+        if not path.is_dir():
+            raise PermissionError("A sandbox profile entry must be a directory")
+        projects.add(path)
+        (writable if access == "read_write" else readonly).add(path)
+    readonly.difference_update(denied)
     for project in projects:
         denied.update(project / name for name in _PRIVATE)
         # PSEC accepts a missing leaf but rejects a missing parent. Keep the
@@ -231,7 +339,7 @@ def filesystem_rules(policy: SandboxPolicy) -> dict[str, list[str]]:
             local_path(git / "config", must_exist=False)
         for name in ("credentials.yaml", ".env"):
             local_path(project / name, must_exist=False)
-        if writable and any(project.is_relative_to(root) for root in grants):
+        if _access(policy, project) == "read_write":
             readonly.update((project / ".git", project / "AGENTS.md"))
     return {"readonlyPaths": sorted(map(str, readonly)), "readwritePaths": sorted(map(str, writable)),
             "deniedPaths": sorted(map(str, denied))}

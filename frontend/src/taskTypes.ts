@@ -24,6 +24,8 @@ export interface TaskSettings {
 }
 export interface TaskWorker {
   id: string;
+  workspace_strategy?: "shared" | "isolated" | "read-only";
+  workspace_state?: "preparing" | "ready" | "sealed" | "aborted" | "failed";
   batch?: number;
   title: string;
   goal: string;

@@ -45,9 +45,10 @@ class TaskTool:
                     "properties": {"title": fields["title"], "goal": goal,
                                    "role": {"enum": roles, "default": "reader"},
                                    "weight": {"type": "integer", "minimum": 1, "maximum": 100, "default": 1},
-                                   "required_reads": {**paths, "description": "Required inputs relative to the original "
+                                   "required_reads": {**paths, "description": "Required inputs relative to the assigned "
                                                       "workspace. For selected attachments use their exact attachment IDs."},
-                                   "required_writes": {**paths, "description": "Required output files. Only for a worker."},
+                                   "required_writes": {**paths, "description": "Required output files relative to the "
+                                                       "assigned workspace. Only for a worker."},
                                    "profile": {"type": "string", "minLength": 1, "maxLength": 128},
                                    "attachments": {"type": "array", "maxItems": 20, "uniqueItems": True,
                                                    "items": {"type": "string", "minLength": 1, "maxLength": 128}}},

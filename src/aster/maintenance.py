@@ -236,7 +236,8 @@ def stop_service(data_dir: Path, *, timeout=15, force=True, expected_instance_id
 
 def doctor(data_dir: Path) -> dict:
     from aster.config import read_yaml
-    from aster.sandbox import normalize_sandbox, sandbox_status
+    from aster.sandbox import sandbox_status
+    from aster.sandbox.profiles import operator_sandbox
 
     checks = {"python": {"available": sys.version_info >= (3, 12), "version": sys.version.split()[0]},
               "powershell7": {"available": bool(shutil.which("pwsh"))},
@@ -247,7 +248,8 @@ def doctor(data_dir: Path) -> dict:
         config_path = Path(data_dir).resolve() / "config.yaml"
         if config_path.is_symlink() or config_path.exists() and config_path.stat().st_nlink > 1:
             raise ValueError("Untrusted configuration link")
-        checks["sandbox"].update(normalize_sandbox(read_yaml(config_path).get("sandbox", {})))
+        sandbox = operator_sandbox(read_yaml(config_path).get("sandbox", {}))
+        checks["sandbox"].update(mode=sandbox["mode"], network_access=sandbox["network_access"])
     except Exception:  # noqa: BLE001 - never surface YAML content, paths or credentials in diagnostics
         checks["sandbox"].update(available=False, reason="Command sandbox configuration could not be validated.")
     for package, module in (("pypdf", "pypdf"), ("python-docx", "docx"), ("openpyxl", "openpyxl"),

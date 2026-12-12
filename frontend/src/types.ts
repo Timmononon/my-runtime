@@ -103,6 +103,7 @@ export interface MessageRecord {
 }
 export type SubagentMode = "off" | "review" | "work" | "auto";
 export type SubagentOptions = {
+  workspace_strategy?: "shared" | "isolated";
   edit_plan?: boolean;
   verify?: boolean;
   profiles?: string[];
@@ -141,7 +142,8 @@ export type SubagentTicket = Pick<
 > & {
   workers: Pick<
     TaskWorker,
-    "id" | "title" | "role" | "state" | "session_id" | "run_id" | "pending_requests" | "batch"
+    "id" | "title" | "role" | "state" | "session_id" | "run_id" | "pending_requests" | "batch" |
+    "workspace_strategy" | "workspace_state"
   >[];
 };
 export interface Run {
@@ -170,9 +172,16 @@ export interface Run {
     total?: number;
   };
 }
+export interface SandboxFilesystem {
+  read_only: string[];
+  read_write: string[];
+  deny: string[];
+}
 export interface CommandSandbox {
   mode: "read-only" | "workspace-write" | "danger-full-access";
   network_access: boolean;
+  profile?: string;
+  profiles?: Record<string, SandboxFilesystem>;
 }
 export type TurnSandbox = Exclude<CommandSandbox["mode"], "danger-full-access">;
 export interface SandboxStatus {
@@ -234,6 +243,7 @@ export interface ContextUsage {
   updated_at: number | null;
 }
 export interface SessionDetail extends Session {
+  change_runs?: string[];
   subagent_turns?: SubagentTurn[];
   requires_reconciliation?: boolean;
   messages: MessageRecord[];

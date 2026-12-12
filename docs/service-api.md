@@ -27,6 +27,32 @@ allowed. The diagnostic endpoint is an authenticated local-operator action.
 `PATCH /management`，传入 `expected_revision` 和 `sandbox`。切换到完全访问还需传
 顶层布尔值 `confirm_full_access: true`。详见[命令沙箱](windows-sandbox.md)。
 
+服务提供 `sandbox_profiles_v1` 时，管理接口的 `sandbox.profiles` 是以名称为键的目录方案表，
+每项可含 `read_only`、`read_write`、`deny` 三个目录数组。`sandbox.profile` 指定当前名称。
+切换时传入读取到的完整方案表和新名称，停用时保留表并省略名称，清空时传 `profiles: {}`。
+Agent、项目和运行请求不能定义或选择方案。单轮 `sandbox_mode` 只能继续收紧权限。
+
+### 文件差异、应用与恢复
+
+能力 `workspace_changes_v1` 允许已认证的本机用户查看和处理文件记录。它不向模型注册工具。
+`GET /sessions/{id}` 中的 `change_runs` 列出有变更或检查点提示的本会话运行 ID。
+
+| 请求 | 用途 |
+|---|---|
+| `GET /runs/{id}/changes` | 返回 `run_id`、`revision`、`changes` 和 `warnings`。列表不含文件正文 |
+| `GET /runs/{id}/changes/{change_id}` | 返回指定项、当前 `revision`、`diff`、`binary` 和 `truncated`。文本差异只按纯文本展示 |
+| `POST /runs/{id}/changes/apply` | 将审查过的独立副本提案应用到原项目 |
+| `POST /runs/{id}/changes/restore` | 按所选检查点撤销本轮项目修改，可能会删除新增文件 |
+
+列表项包含 `id`、`path`、`kind`（`added`、`modified` 或 `deleted`）、`action`、`state`、
+`before_size`、`after_size`，有来源时还含 `worker_id` 和可选的 `worker_title`。路径仅用于展示。操作体只传
+`{"revision":"<列表返回的版本>","change_ids":["<所选变更 ID>"]}`。一次只能提交同一操作下、
+状态为 `ready` 的不同文件。两个 Worker 对同一个文件的提案只能选一个。
+
+两个写入接口均要求明确的人工确认，成功响应为更新后的列表。权限、原文件、任务状态或
+检查点可能在等待期间改变。收到 403 或 409 后重新读取并审查。连接中断或出现 `unknown` 时先核对
+执行记录和实际文件，多文件操作可能已经部分完成。不能自动重发。原始对话保持不变。
+
 ## 本轮子智能体
 
 `GET /capabilities` 返回 `subagents_v1` 时，普通交互对话的 `POST /sessions/{id}/runs`
@@ -42,6 +68,7 @@ Worker 会话不能启用，运行中向 `/messages` 补充内容也不能切换
 |---|---|
 | `edit_plan` | 布尔值。开启后要求每批分工审批，允许修改本批完整方案 |
 | `verify` | 布尔值。每批 1 至 4 项，另加 1 名后置只读复核员，占用工单人数和本轮预算 |
+| `workspace_strategy` | 要求 `isolated_workspaces_v1`。默认 `shared`，`isolated` 让可写执行者在独立副本工作。只读角色不获得写入权限 |
 | `profiles` | 最多 16 个当前可用角色 ID。提交时固定指令和同提供商内的模型选择 |
 | `share_attachments` | 最多 20 个 ID，必须是本轮 `attachments` 的子集。任务实际接收的 ID 还须列入分工 |
 | `followup` | `{run_id,worker_id}` 指向同一会话内已结束且无未决影响的一项。只允许 `review` 或 `work` 开启一项新工作 |

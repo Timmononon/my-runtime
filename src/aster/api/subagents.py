@@ -34,6 +34,7 @@ class SubagentOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     edit_plan: bool = False
     verify: bool = False
+    workspace_strategy: Literal["shared", "isolated"] = "shared"
     profiles: list[str] = Field(default_factory=list, max_length=16)
     share_attachments: list[str] = Field(default_factory=list, max_length=20)
     followup: Followup | None = None
@@ -143,7 +144,7 @@ def visible_batch(ticket, workers):
 
 def visible_options(payload):
     options = payload.get("subagent_options") or {}
-    view = _pick(options, ("edit_plan", "verify", "profiles", "share_attachments"))
+    view = _pick(options, ("edit_plan", "verify", "profiles", "share_attachments", "workspace_strategy"))
     if isinstance(options.get("followup"), dict):
         view["followup"] = _pick(options["followup"], ("run_id", "worker_id"))
     return view
@@ -162,6 +163,7 @@ def visible_choices(payload):
 
 def _worker_detail(worker, *, live):
     item = _pick(worker, ("id", "title", "role", "state", "session_id", "run_id", "removed",
+                          "workspace_strategy", "workspace_state",
                           "profile", "weight", "model", "reasoning_effort", "is_verifier", "failure_reason",
                           "error", "elapsed_seconds", "execution_seconds",
                           "waiting_seconds", "model_requests", "tool_calls", "input_tokens", "output_tokens"))
@@ -170,7 +172,7 @@ def _worker_detail(worker, *, live):
     item["can_followup"] = bool(not live and worker.get("can_followup"))
     if not worker.get("removed"):
         if sandbox := worker.get("sandbox"):
-            item["sandbox"] = _pick(sandbox, ("mode", "network_access"))
+            item["sandbox"] = _pick(sandbox, ("mode", "network_access", "profile"))
         item["goal"] = safe_text(worker["goal"], 8000)
         for key in ("required_reads", "required_writes"):
             item[key] = [safe_text(path, 1024) or "已隐藏" for path in worker.get(key, [])]
@@ -187,7 +189,7 @@ def _worker_detail(worker, *, live):
     item["evidence"] = {
         "records": [_pick(row, ("id", "call_id", "tool", "status", "path", "sha256", "start_line",
                                 "lines", "truncated", "range_complete", "filename", "excerpt", "locations",
-                                "matches", "pages", "exit_code", "excerpt_start_line", "omitted_lines",
+                                "matches", "pages", "exit_code", "outputs", "excerpt_start_line", "omitted_lines",
                                 "withheld", "cached"))
                     for row in evidence.get("records", [])],
         "gaps": [_pick(gap, ("id", "call_id", "tool", "reason", "path", "line", "required"))

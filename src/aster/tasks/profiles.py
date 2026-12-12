@@ -96,7 +96,9 @@ class SubagentProfiles:
 
     def capture_subagent_options(self, session_id, mode, options, selection, settings, user_message):
         options = {} if options is None else options
-        if (not isinstance(options, dict) or set(options) - {"edit_plan", "verify", "profiles", "share_attachments", "followup"}
+        fields = {"edit_plan", "verify", "profiles", "share_attachments", "followup", "workspace_strategy"}
+        if (not isinstance(options, dict) or set(options) - fields
+                or options.get("workspace_strategy", "shared") not in ("shared", "isolated")
                 or any(type(options.get(k, False)) is not bool for k in ("edit_plan", "verify"))):
             raise ValueError("Invalid subagent options")
         if mode not in ("work", "review", "auto"):
@@ -108,6 +110,8 @@ class SubagentProfiles:
         captured = {"edit_plan": options.get("edit_plan", False), "verify": options.get("verify", False),
                     "profiles": _ids(options.get("profiles", []), 16), "profile_snapshots": {},
                     "share_attachments": _ids(options.get("share_attachments", []), 20), "attachment_snapshots": {}}
+        if "workspace_strategy" in options:
+            captured["workspace_strategy"] = options["workspace_strategy"]
         catalog = {p["id"]: p for p in self.subagent_profiles()["profiles"]}
         for profile_id in captured["profiles"]:
             profile = catalog.get(profile_id)

@@ -15,6 +15,7 @@ import yaml
 
 from aster.platform.filesystem import FileLock
 from aster.sandbox.policy import narrow_sandbox, normalize_sandbox
+from aster.sandbox.profiles import operator_sandbox
 
 
 def canonical_http_origin(value: str) -> str:
@@ -161,7 +162,7 @@ def _load_config(
     merged: dict = {"model": "deepseek-flash", "reasoning_effort": "high", "max_output_tokens": 8192}
     allowed: set[str] | None = None
     denied, ask, auto_approve = set(), set(), set()
-    sandbox = normalize_sandbox(layers[0].get("sandbox", {}))
+    sandbox = normalize_sandbox(operator_sandbox(layers[0].get("sandbox", {})))
     roots = None
     for layer_index, layer in enumerate(layers):
         if not isinstance(layer, dict):
@@ -169,13 +170,22 @@ def _load_config(
         if any(str(key).startswith("_") for key in layer):
             raise ValueError("Configuration keys beginning with an underscore are reserved for Runtime snapshots")
         if layer_index and "sandbox" in layer:
+            if isinstance(layer["sandbox"], dict) and layer["sandbox"].keys() - {"mode", "network_access"}:
+                raise ValueError("Only global settings can define or select sandbox profiles")
             sandbox = narrow_sandbox(sandbox, layer["sandbox"])
         if "allowed_roots" in layer:
             proposed = layer["allowed_roots"]
             if (not isinstance(proposed, list) or not proposed
                     or any(not isinstance(path, str) or not path.strip() for path in proposed)):
                 raise ValueError("allowed_roots must contain one or more directory paths")
-            resolved = [Path(path).resolve() for path in proposed]
+            if sandbox.get("profile"):
+                from aster.sandbox.paths import local_path
+                try:
+                    resolved = [local_path(Path(path), must_exist=False) for path in proposed]
+                except OSError:
+                    raise ValueError("A profiled workspace requires canonical allowed_roots") from None
+            else:
+                resolved = [Path(path).resolve() for path in proposed]
             if roots is not None and any(not any(path.is_relative_to(base) for base in roots) for path in resolved):
                 raise ValueError("A configuration overlay cannot broaden allowed_roots")
             roots = resolved

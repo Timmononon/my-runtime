@@ -13,6 +13,7 @@ import type {
 
 export const SUBAGENT_WORKFLOWS = "subagent_workflows_v2";
 export const SUBAGENT_WORKFLOWS_V3 = "subagent_workflows_v3";
+export const ISOLATED_WORKSPACES = "isolated_workspaces_v1";
 
 export function canAssignWorker(mode: SubagentMode, workflowsV3 = false) {
   return mode === "work" || (mode === "auto" && workflowsV3);
@@ -55,6 +56,7 @@ export function submissionOptions(
 ): SubagentOptions | undefined {
   if (!draft) return;
   const options: SubagentOptions = {};
+  if (draft.workspace_strategy) options.workspace_strategy = draft.workspace_strategy;
   if (draft.edit_plan) options.edit_plan = true;
   if (draft.verify) options.verify = true;
   if (draft.profiles?.length) options.profiles = draft.profiles;
@@ -73,6 +75,7 @@ export function toggleItem(list: string[] | undefined, item: string) {
 export function TurnSettings({
   mode,
   workflowsV3,
+  supportsIsolation,
   value,
   files,
   sandbox,
@@ -81,6 +84,7 @@ export function TurnSettings({
 }: {
   mode: SubagentMode;
   workflowsV3?: boolean;
+  supportsIsolation?: boolean;
   value: DraftOptions;
   files: Artifact[];
   sandbox?: CommandSandbox;
@@ -89,6 +93,7 @@ export function TurnSettings({
 }) {
   const [draft, setDraft] = useState(value);
   const { data, error, reload } = useProfiles();
+  const readOnly = sandbox?.mode === "read-only" || draft.sandboxMode === "read-only";
   const roles =
     data?.profiles.filter(
       (item) => canAssignWorker(mode, workflowsV3) || item.role === "reader",
@@ -132,6 +137,29 @@ export function TurnSettings({
           <small>
             只能收紧本轮主智能体和子任务的文件与命令权限。若原配置更严格，仍按原配置执行。
             子任务命令始终禁网，只读角色不能写入。
+          </small>
+        </label>
+      )}
+      {supportsIsolation && canAssignWorker(mode, workflowsV3) && (
+        <label className="field">
+          执行型子任务的工作区
+          <select
+            aria-label="执行型子任务的工作区"
+            disabled={readOnly}
+            value={draft.workspace_strategy || "shared"}
+            onChange={(e) => setDraft({
+              ...draft, workspace_strategy: e.target.value === "isolated" ? "isolated" : "shared",
+            })}
+          >
+            <option value="shared">共享工作区（默认）</option>
+            <option value="isolated">独立副本 · 审查后应用</option>
+          </select>
+          <small>
+            {readOnly
+              ? "本轮只读，不创建可写副本。"
+              : draft.workspace_strategy === "isolated"
+                ? "每个执行者在自己的项目副本中修改文件。任务结束后，在回答下方查看差异并选择应用。主智能体仍使用原工作区。"
+                : "执行者可直接修改获准的项目文件。重复声明的交付路径会被拒绝，脚本仍可能改到同一文件。"}
           </small>
         </label>
       )}

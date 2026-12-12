@@ -1,4 +1,7 @@
 import type { CommandSandbox, SandboxStatus } from "./types";
+import SandboxSettingsProfiles, {
+  profilesChanged,
+} from "./SandboxSettingsProfiles";
 import "./sandbox.css";
 
 const labels = {
@@ -17,7 +20,8 @@ export function sandboxSummary(value?: CommandSandbox) {
   return value.mode === "danger-full-access"
     ? "完全访问 · 命令使用当前 Windows 用户权限，可联网"
     : labels[value.mode] +
-        (value.network_access ? " · 允许命令出站联网" : " · 禁止命令联网");
+        (value.network_access ? " · 允许命令出站联网" : " · 禁止命令联网") +
+        (value.profile ? " · " + value.profile : "");
 }
 
 export function selectSandboxMode(
@@ -26,6 +30,10 @@ export function selectSandboxMode(
 ): CommandSandbox {
   const full = mode === "danger-full-access";
   return {
+    ...(current.profiles ? { profiles: current.profiles } : {}),
+    ...(!full && current.profile !== undefined
+      ? { profile: current.profile }
+      : {}),
     mode,
     network_access:
       full || (current.mode !== "danger-full-access" && current.network_access),
@@ -52,7 +60,9 @@ export default function SandboxSettings({
   const full = draft.mode === "danger-full-access";
   const invalidConfig = status?.reason?.startsWith("Invalid command sandbox");
   const changed =
-    saved.mode !== draft.mode || saved.network_access !== draft.network_access;
+    saved.mode !== draft.mode ||
+    saved.network_access !== draft.network_access ||
+    profilesChanged(saved, draft);
   return (
     <section className="settings-card sandbox-settings" aria-label="命令沙箱">
       <div className="sandbox-heading">
@@ -86,7 +96,12 @@ export default function SandboxSettings({
         >
           <option value="workspace-write">工作区写入（默认）</option>
           <option value="read-only">只读</option>
-          <option value="danger-full-access">完全访问（高风险）</option>
+          <option
+            value="danger-full-access"
+            disabled={draft.profile !== undefined}
+          >
+            完全访问（高风险）
+          </option>
         </select>
       </label>
       {full ? (
@@ -112,8 +127,17 @@ export default function SandboxSettings({
         <p className="sandbox-caption">
           {draft.mode === "read-only"
             ? "命令与文件工具只可读取授权项目。命令仍可写入专用临时目录。"
-            : "命令与文件工具可修改授权工作区内的普通文件。敏感目录仍受保护。"}
+            : draft.profile !== undefined
+              ? "只允许写入方案中的读写目录。若需完全访问，请先将目录权限方案改为“沿用沙箱模式”。"
+              : "命令与文件工具可修改授权工作区内的普通文件。敏感目录仍受保护。"}
         </p>
+      )}
+      {!full && (
+        <SandboxSettingsProfiles
+          draft={draft}
+          busy={busy}
+          onChange={onChange}
+        />
       )}
       <label className="check-field">
         <input
