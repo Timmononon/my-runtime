@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from aster.platform.filesystem import FileLock
+from aster.sandbox.policy import narrow_sandbox, normalize_sandbox
 
 
 def canonical_http_origin(value: str) -> str:
@@ -119,13 +120,15 @@ def load_config(
     project_id: str | None = None,
     overrides: dict | None = None,
     cwd: Path | None = None,
+    include_instructions: bool = True,
 ) -> ConfigSnapshot:
     """Read one coherent configuration while management commits file pairs."""
     agent_id = safe_identifier(agent_id)
     with FileLock(Path(data_dir).resolve() / ".management.lock"):
         from aster.customization.transactions import recover_management_transactions
         recover_management_transactions(data_dir, agent_id=agent_id)
-        return _load_config(data_dir, agent_id=agent_id, project_id=project_id, overrides=overrides, cwd=cwd)
+        return _load_config(data_dir, agent_id=agent_id, project_id=project_id, overrides=overrides, cwd=cwd,
+                            include_instructions=include_instructions)
 
 
 def _load_config(
@@ -135,6 +138,7 @@ def _load_config(
     project_id: str | None = None,
     overrides: dict | None = None,
     cwd: Path | None = None,
+    include_instructions: bool = True,
 ) -> ConfigSnapshot:
     """Global -> agent -> project -> run; permission overlays only narrow access.
 
@@ -157,11 +161,24 @@ def _load_config(
     merged: dict = {"model": "deepseek-flash", "reasoning_effort": "high", "max_output_tokens": 8192}
     allowed: set[str] | None = None
     denied, ask, auto_approve = set(), set(), set()
+    sandbox = normalize_sandbox(layers[0].get("sandbox", {}))
+    roots = None
     for layer_index, layer in enumerate(layers):
         if not isinstance(layer, dict):
             raise TypeError("Configuration layer must be a mapping")
         if any(str(key).startswith("_") for key in layer):
             raise ValueError("Configuration keys beginning with an underscore are reserved for Runtime snapshots")
+        if layer_index and "sandbox" in layer:
+            sandbox = narrow_sandbox(sandbox, layer["sandbox"])
+        if "allowed_roots" in layer:
+            proposed = layer["allowed_roots"]
+            if (not isinstance(proposed, list) or not proposed
+                    or any(not isinstance(path, str) or not path.strip() for path in proposed)):
+                raise ValueError("allowed_roots must contain one or more directory paths")
+            resolved = [Path(path).resolve() for path in proposed]
+            if roots is not None and any(not any(path.is_relative_to(base) for base in roots) for path in resolved):
+                raise ValueError("A configuration overlay cannot broaden allowed_roots")
+            roots = resolved
         merged = _merge(merged, layer)
         permissions = layer.get("permissions", {})
         if not isinstance(permissions, dict):
@@ -181,6 +198,7 @@ def _load_config(
             auto_approve = set(permissions.get("auto_approve_tools") or [])
         elif permissions.get("auto_approve_tools") is not None:
             auto_approve &= set(permissions["auto_approve_tools"])
+    merged["sandbox"] = sandbox
     merged["permissions"] = {
         "allowed_tools": sorted(allowed) if allowed is not None else None,
         "denied_tools": sorted(denied),
@@ -257,13 +275,13 @@ def _load_config(
         project_dir / "PROJECT.md" if project_dir else None,
         project_dir / "AGENTS.md" if project_dir else None,
     ]
-    local_paths = [workspace / "AGENTS.md", workspace / ".aster" / "INSTRUCTIONS.md",
-                   *sorted((workspace / ".aster" / "rules").glob("*.md"), key=lambda path: path.name),
-                   workspace / ".aster" / "instructions.local.md"]
+    local_paths = ([workspace / "AGENTS.md", workspace / ".aster" / "INSTRUCTIONS.md",
+                    *sorted((workspace / ".aster" / "rules").glob("*.md"), key=lambda path: path.name),
+                    workspace / ".aster" / "instructions.local.md"] if include_instructions else [])
     for path in local_paths:
         if path.exists() and not path.resolve().is_relative_to(workspace):
             raise ValueError("Project instruction files must remain inside the working directory")
-    for path in [*paths, *local_paths]:
+    for path in [*paths, *local_paths] if include_instructions else []:
         if path is not None and path.is_file() and path.resolve() not in seen:
             seen.add(path.resolve())
             instructions.append(f"Source: {path}\n{path.read_text(encoding='utf-8-sig')}")

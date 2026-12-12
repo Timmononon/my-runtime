@@ -15,6 +15,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 from desktop_notices import write_frontend_notices
+from vendor_mxc import verify_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = ROOT / "desktop"
@@ -92,6 +93,13 @@ def validate_runtime(runtime: Path, version: str) -> None:
             or manifest.get("aster_version") != version or not manifest.get("packages")
             or not re.fullmatch(r"[0-9a-f]{64}", manifest.get("wheel_sha256", ""))):
         raise ValueError("Expected the distribution produced by scripts/build_desktop_runtime.py")
+    pins = verify_payload(runtime / "Lib/site-packages")
+    sandbox = manifest.get("command_sandbox")
+    if (not isinstance(sandbox, dict) or not pins.items() <= sandbox.items()
+            or sandbox.get("backend") != "mxc" or type(sandbox.get("available")) is not bool
+            or sandbox.get("status") != ("verified" if sandbox["available"] else "blocked_unavailable")
+            or not all(sandbox.get(key) is True for key in ("doctor", "clean_path", "approved_ledger"))):
+        raise ValueError("Missing or invalid command sandbox verification in runtime manifest")
     forbidden = {".git", ".aster", ".api-token", "api.token", "credentials.yaml", ".env", "pyvenv.cfg",
                  "runtime.db", "runtime.db-wal", "runtime.db-shm", "service.json", "service.stop.json"}
     for dirpath, dirs, files in os.walk(runtime):

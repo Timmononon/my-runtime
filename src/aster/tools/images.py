@@ -11,6 +11,8 @@ from jsonschema import validate
 
 from aster.domain import ToolResult, ToolSpec
 from aster.platform.filesystem import digest
+from aster.sandbox.parser import parser_denial, run_parser
+from aster.sandbox.paths import local_path
 from aster.tools.files import TEXT, artifact, failure, read_path, schema
 
 
@@ -87,6 +89,24 @@ def render_worker(kind: str, source: Path, target: Path, options: dict) -> dict:
     return {"images": images, "total_pages": count, "pages": pages, "method": "pdfium-page-render"}
 
 
+def _checked_frame(item, target: Path, maximum: int, *, pdf: bool):
+    field = "page" if pdf else "frame"
+    if (set(item) != {"path", "width", "height", field}
+            or any(type(item[key]) is not int or not 1 <= item[key] <= maximum for key in ("width", "height"))
+            or type(item[field]) is not int or item[field] < 1):
+        raise ValueError("Invalid image worker metadata")
+    path = Path(item["path"])
+    if path.parent != target or not re.fullmatch(r"[a-f0-9]{32}\.jpg", path.name):
+        raise PermissionError("Rendered image is outside the assigned output")
+    local_path(path)
+    if not path.is_file() or not 4 <= path.stat().st_size <= 8 * 1024 * 1024:
+        raise ValueError("Invalid rendered image size")
+    with path.open("rb") as stream:
+        if stream.read(2) != b"\xff\xd8" or stream.seek(-2, 2) < 2 or stream.read(2) != b"\xff\xd9":
+            raise ValueError("Invalid rendered image format")
+    return path
+
+
 class ImageTool:
     def __init__(self, supervisor, *, pdf=False):
         self.supervisor = supervisor
@@ -104,9 +124,13 @@ class ImageTool:
     async def execute(self, arguments, context):
         try:
             validate(arguments, self.spec.parameters)
+            if denied := parser_denial(context):
+                return denied
             if context.cancel.is_set():
                 return ToolResult("Cancelled before image read", True, "cancelled", "not_executed")
             source = read_path(arguments["path"], context)
+            if not source.is_file():
+                raise ValueError("Image input must be a file")
             if source.stat().st_size > 100 * 1024 * 1024:
                 raise ValueError("Input exceeds 100 MiB")
             options = {**arguments, "max_pages": arguments.get("max_pages", 5)}
@@ -114,20 +138,24 @@ class ImageTool:
                 page_numbers(options["pages"], options["max_pages"])
             before = digest(source)
             target = context.artifact_dir / ("images-" + uuid.uuid4().hex)
-            result = await self.supervisor.run(
-                [sys.executable, "-m", "aster.tools.images", self.spec.name, str(source), str(target), json.dumps(options)],
-                cwd=context.cwd, artifact_dir=context.artifact_dir, cancel=context.cancel,
-                timeout=arguments.get("timeout", 60), env={"PYTHONIOENCODING": "utf-8"})
+            result = await run_parser(self.supervisor, context, source, options, target=target, kind=self.spec.name)
             if result.cancelled or result.timed_out or result.exit_code != 0 or result.error:
                 category = "cancelled" if result.cancelled else "timeout" if result.timed_out else "image"
                 return ToolResult(f"Image rendering failed: {result.error or result.stderr or category}", True, category)
-            if digest(source) != before:
+            if read_path(arguments["path"], context) != source or digest(source) != before:
                 raise ValueError("Source changed during rendering; retry the read")
             output = next(item for item in result.artifacts if item["stream"] == "stdout")
             payload = json.loads(Path(output["path"]).read_text(encoding="utf-8"))
             records, parts = [], []
-            for item in payload.pop("images"):
-                path = Path(item.pop("path"))
+            pdf = self.spec.name == "pdf_read_pages"
+            images = payload.pop("images")
+            fields = {"total_pages", "pages", "method"} if pdf else {"source_width", "source_height", "method"}
+            if (set(payload) != fields or not isinstance(images, list)
+                    or not 1 <= len(images) <= (options["max_pages"] if pdf else 1)):
+                raise ValueError("Invalid image worker result")
+            for item in images:
+                path = _checked_frame(item, target, options.get("max_dimension", 1600), pdf=pdf)
+                item.pop("path")
                 record = artifact(path, context, "image/jpeg", kind="rendered-image", source=str(source),
                                   source_sha256=before, **item)
                 records.append(record)

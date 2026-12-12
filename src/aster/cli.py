@@ -17,7 +17,7 @@ from aster.customization.credentials import CredentialStore
 from aster.domain import to_dict
 from aster.paths import resolve_data_dir
 from aster.service import RunCoordinator
-from aster.state.store import TERMINAL
+from aster.state.store import ACTIVE, TERMINAL
 
 
 def parser():
@@ -46,6 +46,17 @@ def parser():
     run.add_argument("--json", action="store_true")
     run.add_argument("--no-stream", action="store_true")
     run.add_argument("--unattended", action="store_true")
+    run.add_argument("--sandbox", dest="sandbox_mode", choices=("read-only", "workspace-write"),
+                     help="Limit every turn in this invocation to this mode or stricter, with command networking off.")
+    run.add_argument("--subagents", choices=("review", "work", "auto"),
+                     help="This turn only. Auto may delegate local reads. Work permits approved actions.")
+    run.add_argument("--edit-plan", action="store_true", help="Require review even for preauthorized delegation")
+    run.add_argument("--verify", action="store_true", help="Add a separate reader to check completed assignments")
+    run.add_argument("--profile", action="append", default=[], metavar="ID", help="Offer a selected subagent profile")
+    run.add_argument("--share-attachment", action="append", default=[], metavar="ID",
+                     help="Allow sharing this turn's --attachment ID with an assigned subagent")
+    run.add_argument("--followup", nargs=2, metavar=("RUN_ID", "WORKER_ID"),
+                     help="Ask one new subagent to follow up on a settled assignment")
     run.add_argument("--attachment", action="append", default=[], metavar="ID", help="Use a registered session attachment")
     run.add_argument("--attach", action="append", default=[], type=Path, metavar="PATH", help="Register a file inside the session workspace")
     recover = commands.add_parser("recover")
@@ -117,7 +128,8 @@ def _print(value):
 
 
 async def _prompt(text):
-    return await asyncio.to_thread(input, text)
+    print(text, end="", file=sys.stderr, flush=True)
+    return await asyncio.to_thread(input, "")
 
 
 class ConsoleSink:
@@ -138,6 +150,12 @@ class ConsoleSink:
             self.seen.add(request_id)
             allow = False
             if not self.unattended:
+                sandbox = payload.get("sandbox")
+                if (isinstance(sandbox, dict)
+                        and sandbox.get("mode") in ("read-only", "workspace-write", "danger-full-access")
+                        and type(sandbox.get("network_access")) is bool):
+                    network = "enabled" if sandbox["network_access"] else "disabled"
+                    print(f"Command sandbox {sandbox['mode']} · command networking {network}", file=sys.stderr)
                 print("\nApproval:", payload.get("tool_name"), json.dumps(payload.get("arguments", {}), ensure_ascii=False), file=sys.stderr)
                 allow = (await _prompt("Allow this call? [y/N] ")).strip().lower() == "y"
             result = self.approve(request_id, allow)
@@ -152,6 +170,122 @@ class ConsoleSink:
             result = self.answer(request_id, text)
             if asyncio.iscoroutine(result):
                 await result
+
+
+class SensitivePrompt(RuntimeError):
+    """The terminal cannot safely display a full request for review."""
+
+
+def _subagent_flags(args):
+    values = {k: v for k, v in {"edit_plan": args.edit_plan, "verify": args.verify,
+                                 "profiles": args.profile, "share_attachments": args.share_attachment}.items() if v}
+    if args.followup:
+        values["followup"] = {"run_id": args.followup[0], "worker_id": args.followup[1]}
+    if values and not args.subagents:
+        raise ValueError("Select --subagents when using subagent options")
+    if not set(args.share_attachment) <= set(args.attachment):
+        raise ValueError("Use --attachment for each --share-attachment on this turn")
+    if args.followup and (not args.session or args.subagents == "auto"):
+        raise ValueError("--followup requires --session with --subagents review or work")
+    return {"subagent_options": values} if values else {}
+
+
+def _bound_requests(run):
+    """Read only live human prompts bound to this parent or its exact child runs."""
+    if run["status"] in TERMINAL:
+        return
+    parent = (run["session_id"], run["id"])
+    for item in run.get("pending_requests", []):
+        if (item["state"] == "pending" and (item["session_id"], item["run_id"]) == parent
+                and item["kind"] in {"approval", "question"}):
+            yield (*parent, item["id"]), item["kind"], item["payload"]
+    ticket = run.get("subagent_ticket")
+    if (not ticket or (ticket["source_session_id"], ticket["parent_run_id"]) != parent
+            or ticket["state"] in TERMINAL):
+        return
+    for worker in ticket["workers"]:
+        if (not worker["run_id"] or worker["state"] != "waiting"
+                or run["subagents"] != "work" and worker["role"] != "reader"):
+            continue
+        for item in worker["pending_requests"]:
+            if item["kind"] in {"approval", "question"} and item["state"] == "pending":
+                key = (*parent, ticket["id"], worker["id"], worker["session_id"], worker["run_id"], item["id"])
+                yield key, item["kind"], item["payload"]
+
+
+async def _wait_supervised(fetch, sink, sid, rid, mode, *, edit=None):
+    """Prompt serially. A terminal or superseded approval cannot be answered from a stale terminal."""
+    from aster.memory.auto_capture import contains_sensitive_text
+
+    async def current():
+        run = await fetch(rid)
+        if (run["id"], run["session_id"], run.get("subagents")) != (rid, sid, mode):
+            raise RuntimeError("The Runtime returned a different supervising run or mode")
+        return run
+
+    while True:
+        run = await current()
+        if run["status"] in TERMINAL:
+            return {"session_id": sid, "run_id": rid, "status": run["status"],
+                    "text": run["answer"], "error": run["error"]}
+        pending = next((item for item in _bound_requests(run) if item[0][-1] not in sink.seen), None)
+        if pending is None:
+            await asyncio.sleep(0.15)
+            continue
+        key, kind, payload = pending
+        request_id = key[-1]
+        if contains_sensitive_text(json.dumps(payload, ensure_ascii=False)):
+            raise SensitivePrompt("Sensitive request withheld. Cancellation requested.")
+        if len(key) > 3:
+            print(f"Subagent {key[3]}", file=sys.stderr)
+
+        async def resolve(identity, value, original=pending):
+            if identity != original[0][-1] or original not in _bound_requests(await current()):
+                return
+            callback = sink.approve if original[1] == "approval" else sink.answer
+            result = callback(identity, value)
+            if asyncio.iscoroutine(result):
+                await result
+
+        sink.seen.add(request_id)
+        if (edit and kind == "approval" and payload.get("editable") is True
+                and payload.get("tool_name") == "task_delegate" and len(key) == 3):
+            print("Approval: task_delegate", json.dumps(payload["arguments"], ensure_ascii=False), file=sys.stderr)
+            reply = (await _prompt("Approve [y], edit [e], or deny [N]? ")).strip().lower()
+            if reply != "e":
+                await resolve(request_id, reply == "y")
+                continue
+            while True:
+                text = await _prompt("Revised plan (one line of JSON, blank to deny): ")
+                if not text:
+                    await resolve(request_id, False)
+                    break
+                try:
+                    plan = json.loads(text)
+                except ValueError:
+                    print("Enter a JSON object.", file=sys.stderr)
+                    continue
+                if not isinstance(plan, dict) or contains_sensitive_text(json.dumps(plan, ensure_ascii=False)):
+                    print("Provide a plan without sensitive data.", file=sys.stderr)
+                    continue
+                print(json.dumps(plan, ensure_ascii=False), file=sys.stderr)
+                if (await _prompt("Approve this exact plan? [y/N] ")).strip().lower() != "y":
+                    await resolve(request_id, False)
+                    break
+                if pending in _bound_requests(await current()):
+                    try:
+                        submitted = edit(request_id, plan)
+                        if asyncio.iscoroutine(submitted):
+                            await submitted
+                    except (RuntimeError, ValueError):
+                        if pending in _bound_requests(await current()):
+                            print("Plan not accepted. Check its fields and role limits.", file=sys.stderr)
+                            continue
+                        raise
+                break
+            continue
+        prompt = ConsoleSink(approve=resolve, answer=resolve, stream=False)
+        await prompt(kind + ".waiting", {**payload, "request_id": request_id})
 
 
 def _show_outcome(result, sink, *, json_output=False):
@@ -196,7 +330,7 @@ async def _local_work(args, coordinator):
         return 0
     if args.command == "performance":
         from aster.engine.telemetry import performance
-        _print(performance(coordinator.store, args.run_id))
+        _print(performance(coordinator.store, args.run_id, data_dir=coordinator.data_dir))
         return 0
     if args.command == "reconcile":
         from aster.domain import ToolResult
@@ -210,11 +344,20 @@ async def _local_work(args, coordinator):
         result = await coordinator.recover(args.run_id, emit=sink,
                                            allow_configuration_change=args.allow_configuration_change)
         return _show_outcome(result, sink, json_output=args.json)
+    options = _subagent_flags(args)
     sid = args.session or coordinator.create_session(args.cwd or Path.cwd(), agent_id=args.agent, project_id=args.project)["id"]
+    if (args.subagents or args.sandbox_mode) and args.session:
+        previous = coordinator.store.list_runs(sid, statuses=(*ACTIVE, "queued"))
+        if previous and not (len(previous) == 1 and previous[0]["status"] == "queued" and args.request_id
+                             and previous[0]["request_id"] == args.request_id
+                             and coordinator.store.run_request(previous[0]["id"]).get("subagents") == args.subagents
+                             and coordinator.store.run_request(previous[0]["id"]).get("sandbox_mode") == args.sandbox_mode):
+            raise RuntimeError("Resolve the existing active or queued request in this session before starting a scoped run")
     attachment_ids = list(args.attachment)
     for path in args.attach:
         attachment_ids.append(coordinator.attachments.register_path(sid, path)["attachment_id"])
     interactive = args.prompt is None and args.template_command is None
+    mode, request_id = args.subagents, args.request_id
     while True:
         text = await _prompt("aster> ") if interactive else args.prompt or args.template_command
         if interactive and text.strip() in {"/exit", "/quit"}:
@@ -223,16 +366,31 @@ async def _local_work(args, coordinator):
             if interactive:
                 continue
             raise ValueError("Prompt is empty")
-        run = await coordinator.submit(sid, text, request_id=args.request_id, unattended=args.unattended,
-                                        command=args.template_command, command_args=_command_args(args.command_arg), attachments=attachment_ids)
+        run = await coordinator.submit(sid, text, request_id=request_id, unattended=args.unattended,
+                                        command=args.template_command, command_args=_command_args(args.command_arg),
+                                        attachments=attachment_ids, **({"subagents": mode, **options} if mode else {}),
+                                        **({"sandbox_mode": args.sandbox_mode} if args.sandbox_mode else {}))
         attachment_ids = []
-        coordinator.add_sink(run["id"], sink)
         try:
-            result = await coordinator.wait(run["id"])
-        except asyncio.CancelledError:
+            if mode:
+                from aster.api.app import _subagent_progress
+
+                async def fetch(rid, requested_mode=mode):
+                    parent = coordinator.store.get_run(rid)
+                    return {**parent, "subagents": coordinator.store.run_request(rid).get("subagents"),
+                            "pending_requests": coordinator.store.pending_requests(rid),
+                            "subagent_ticket": _subagent_progress(coordinator, parent, requested_mode)}
+
+                result = await _wait_supervised(fetch, sink, sid, run["id"], mode,
+                                                edit=coordinator.approvals.approve_plan)
+            else:
+                coordinator.add_sink(run["id"], sink)
+                result = await coordinator.wait(run["id"])
+        except (asyncio.CancelledError, EOFError, SensitivePrompt):
             coordinator.cancel(run["id"])
             await coordinator.wait(run["id"])
             raise
+        mode, request_id = None, None
         code = _show_outcome(result, sink, json_output=args.json)
         sink.streamed = False
         if not interactive:
@@ -241,12 +399,20 @@ async def _local_work(args, coordinator):
 
 async def _remote_work(args, status):
     host = status["host"]
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("Daemon address must be loopback")
+    mode = getattr(args, "subagents", None)
+    sandbox = {"sandbox_mode": args.sandbox_mode} if getattr(args, "sandbox_mode", None) else {}
     host = f"[{host}]" if ":" in host else host
     url = f"http://{host}:{status['port']}"
     async with httpx.AsyncClient(base_url=url, headers={"Authorization": "Bearer " + load_api_token(args.data_dir)}, timeout=None, trust_env=False) as client:
         async def request(method, path, **kwargs):
             response = await client.request(method, path, **kwargs)
             if response.is_error:
+                if sandbox:
+                    raise RuntimeError(f"Local sandbox request failed ({response.status_code})")
+                if mode:
+                    raise RuntimeError(f"Local subagent request failed ({response.status_code})")
                 raise RuntimeError(f"Local API {response.status_code}: {response.text}")
             return response.json()
 
@@ -303,49 +469,76 @@ async def _remote_work(args, status):
         recovery = None
         if args.command == "recover":
             run_id = args.run_id
+            # A supervised recovery can only summarize an already settled batch.
+            # Historical approval events and model deltas are not live requests.
+            if (await request("GET", f"/runs/{run_id}")).get("subagents"):
+                try:
+                    result = await request("POST", f"/runs/{run_id}/recover",
+                                           json={"allow_configuration_change": args.allow_configuration_change})
+                except asyncio.CancelledError:
+                    await request("POST", f"/runs/{run_id}/cancel")
+                    raise
+                return _show_outcome(result, sink, json_output=args.json)
             recovery = asyncio.create_task(request("POST", f"/runs/{run_id}/recover", json={"allow_configuration_change": args.allow_configuration_change}))
             cursor = 0
         else:
+            options = _subagent_flags(args)
+            if mode or sandbox:
+                reply = await request("GET", "/capabilities")
+                capabilities = reply.get("capabilities") if isinstance(reply, dict) else None
+                if sandbox and (not isinstance(capabilities, list) or "command_sandbox_v1" not in capabilities):
+                    raise RuntimeError("The running daemon does not support --sandbox. Update it before submitting.")
+                if mode and (not isinstance(capabilities, list) or "subagents_v1" not in capabilities):
+                    raise RuntimeError("The running daemon does not support subagents")
+                if (options or mode == "auto") and "subagent_workflows_v2" not in capabilities:
+                    raise RuntimeError("The running daemon does not support advanced subagent options")
             sid = args.session or (await request("POST", "/sessions", json={"cwd": str(args.cwd or Path.cwd()),
                       "agent_id": args.agent, "project_id": args.project}))["id"]
             attachment_ids = list(args.attachment)
             for path in args.attach:
-                attachment_ids.append((await request("POST", f"/sessions/{sid}/attachments/from-path", json={"path": str(path.resolve())}))["attachment_id"])
+                attachment_ids.append((await request("POST", f"/sessions/{sid}/attachments/from-path", json={"path": str(path)}))["attachment_id"])
             text = args.prompt or args.template_command or await _prompt("aster> ")
             if args.prompt is None and args.template_command is None and text.strip() in {"/quit", "/exit"}:
                 return 0
             run_id = (await request("POST", f"/sessions/{sid}/runs", json={"text": text, "request_id": args.request_id,
                           "unattended": args.unattended, "command": args.template_command,
-                          "command_args": _command_args(args.command_arg), "attachments": attachment_ids}))["id"]
+                          "command_args": _command_args(args.command_arg), "attachments": attachment_ids,
+                          **sandbox, **({"subagents": mode, **options} if mode else {})}))["id"]
             cursor = 0
         try:
             while True:
-                response = await client.get(f"/runs/{run_id}/events", params={"after": cursor, "follow": "false"})
-                response.raise_for_status()
-                for line in response.text.splitlines():
-                    if line.startswith("data: "):
-                        event = json.loads(line[6:])
-                        cursor = event["event_id"]
-                        await sink(event["type"], event["payload"])
-                run = await request("GET", f"/runs/{run_id}")
-                if run["status"] in TERMINAL and (recovery is None or recovery.done()):
-                    if recovery:
-                        result = await recovery
-                    else:
-                        result = {"session_id": run["session_id"], "run_id": run_id, "status": run["status"],
-                                  "text": run["answer"], "error": run["error"]}
-                    code = _show_outcome(result, sink, json_output=args.json)
-                    if recovery is not None or args.prompt is not None or args.template_command is not None:
-                        return code
-                    text = await _prompt("aster> ")
-                    if text.strip() in {"/quit", "/exit"}:
-                        return 0
-                    run_id = (await request("POST", f"/sessions/{sid}/runs", json={"text": text,
-                                                       "unattended": args.unattended}))["id"]
-                    cursor, sink.streamed = 0, False
-                    continue
-                await asyncio.sleep(0.15)
-        except asyncio.CancelledError:
+                if mode:
+                    result = await _wait_supervised(
+                        lambda rid: request("GET", f"/runs/{rid}"), sink, sid, run_id, mode,
+                        edit=lambda pid, plan: request("POST", f"/approvals/{pid}/decision",
+                                                       json={"approved": True, "subagent_plan": plan}),
+                    )
+                    mode = None
+                else:
+                    response = await client.get(f"/runs/{run_id}/events", params={"after": cursor, "follow": "false"})
+                    response.raise_for_status()
+                    for line in response.text.splitlines():
+                        if line.startswith("data: "):
+                            event = json.loads(line[6:])
+                            cursor = event["event_id"]
+                            await sink(event["type"], event["payload"])
+                    run = await request("GET", f"/runs/{run_id}")
+                    if run["status"] not in TERMINAL or (recovery and not recovery.done()):
+                        await asyncio.sleep(0.15)
+                        continue
+                    result = await recovery if recovery else {
+                        "session_id": run["session_id"], "run_id": run_id, "status": run["status"],
+                        "text": run["answer"], "error": run["error"]}
+                code = _show_outcome(result, sink, json_output=args.json)
+                if recovery is not None or args.prompt is not None or args.template_command is not None:
+                    return code
+                text = await _prompt("aster> ")
+                if text.strip() in {"/quit", "/exit"}:
+                    return 0
+                run_id = (await request("POST", f"/sessions/{sid}/runs", json={"text": text,
+                                                   "unattended": args.unattended, **sandbox}))["id"]
+                cursor, sink.streamed = 0, False
+        except (asyncio.CancelledError, EOFError, SensitivePrompt):
             await request("POST", f"/runs/{run_id}/cancel")
             raise
 
@@ -389,7 +582,10 @@ async def _foreground(args):
     with ServiceLease(args.data_dir, host=None, port=None):
         coordinator = RunCoordinator(args.data_dir)
         try:
-            await coordinator.start()
+            if getattr(args, "subagents", None) or getattr(args, "sandbox_mode", None):
+                coordinator.prepare_foreground_supervision()
+            elif args.command != "performance":
+                await coordinator.start()
             return await _local_work(args, coordinator)
         finally:
             await coordinator.close()
@@ -457,6 +653,10 @@ def main(argv=None):
             return asyncio.run(evaluate(args))
         if args.command == "run" and args.template_command and args.prompt is not None:
             raise ValueError("A positional prompt and --command are mutually exclusive")
+        if args.command == "run" and args.subagents and args.unattended:
+            raise ValueError("--subagents requires an attended run and cannot be combined with --unattended")
+        if args.command == "run":
+            _subagent_flags(args)
         if args.command == "doctor":
             _print(maintenance.doctor(args.data_dir))
             return 0
@@ -526,7 +726,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         print("Cancelled.", file=sys.stderr)
         return 130
-    except (RuntimeError, ValueError, OSError, httpx.HTTPError) as error:
+    except (RuntimeError, ValueError, OSError, EOFError, httpx.HTTPError) as error:
         print(f"aster: {error}", file=sys.stderr)
         return 2
 

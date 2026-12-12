@@ -36,6 +36,7 @@ import type {
   Lineage,
   Mail,
   MessageRecord,
+  Pending,
   Performance,
   Run,
   Session,
@@ -45,12 +46,26 @@ import type {
   RunSelection,
   Project,
   Skill,
+  SubagentMode,
 } from "./types";
 import Management from "./Management";
 import ChatSearchDialog from "./ChatSearchDialog";
 import TaskBoard from "./TaskBoard";
 import Conversation from "./Conversation";
 import PendingCard from "./PendingCard";
+import {
+  SUBAGENTS,
+  SubagentProgress,
+  subagentLabels,
+  subagentTicketFor,
+} from "./Subagents";
+import { SUBAGENT_DETAILS, type SupervisionLinks } from "./SubagentDetails";
+import {
+  SUBAGENT_WORKFLOWS,
+  TurnSettings,
+  submissionOptions,
+  type DraftOptions,
+} from "./SubagentOptions";
 import SideChatPanel from "./SideChatPanel";
 import {
   RECONCILIATION_NOTICE,
@@ -183,7 +198,10 @@ export default function App() {
     [deliverables, setDeliverables] = useState<Artifact[]>([]),
     [attached, setAttached] = useState<Artifact[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({}),
-    [draftFiles, setDraftFiles] = useState<Record<string, Artifact[]>>({});
+    [draftFiles, setDraftFiles] = useState<Record<string, Artifact[]>>({}),
+    [draftModes, setDraftModes] = useState<Record<string, SubagentMode>>({}),
+    [draftOptions, setDraftOptions] = useState<Record<string, DraftOptions>>({}),
+    [editingTurn, setEditingTurn] = useState<string | null>(null);
   const [view, setView] = useState("chat"),
     [taskFocus, setTaskFocus] = useState<string | null>(null),
     [githubFocus, setGithubFocus] = useState<string | null>(null),
@@ -240,6 +258,7 @@ export default function App() {
     [newAgent, setNewAgent] = useState("default"),
     [newProject, setNewProject] = useState("");
   const [projects, setProjects] = useState<Project[]>([]),
+    [globalSandbox, setGlobalSandbox] = useState<RuntimeManagement["sandbox"]>(),
     [agents, setAgents] = useState<ManagedAgent[]>([]),
     [providers, setProviders] = useState<ModelProvider[]>([]),
     [protocols, setProtocols] = useState<ProviderProtocol[]>([]),
@@ -281,11 +300,13 @@ export default function App() {
     newProjectRef = useRef(newProject),
     draftsRef = useRef(drafts),
     draftFilesRef = useRef(draftFiles),
+    draftModesRef = useRef(draftModes),
     skillsRequest = useRef(0);
   selectionRef.current = selection;
   newProjectRef.current = newProject;
   draftsRef.current = drafts;
   draftFilesRef.current = draftFiles;
+  draftModesRef.current = draftModes;
   const conversation = useRef<HTMLDivElement>(null),
     conversationContent = useRef<HTMLDivElement>(null),
     scrolledUpRef = useRef(false),
@@ -306,6 +327,7 @@ export default function App() {
     key = selected || newDraftKey,
     draft = drafts[key] || "",
     chosenFiles = draftFiles[key] || [],
+    subagents = draftModes[key] || "off",
     busy = activeStatus(run?.status),
     requiresReconciliation = runRequiresReconciliation(
       run,
@@ -326,18 +348,24 @@ export default function App() {
       run?.id === compactionFlight.current?.runId,
     closed = !!lineage?.closed_at,
     readOnly = sessionState(detail) !== "active",
-    localTask =
-      (
-        detail as
-          | (SessionDetail & {
-              local_task?: {
-                ticket_id: string;
-                worker_id: string;
-                role: string;
-              } | null;
-            })
-          | null
-      )?.local_task || null,
+    localTask = detail?.local_task || null,
+    managedSubagent = !!localTask?.subagent_mode,
+    supportsSubagents =
+      runtimeCapabilities.includes(SUBAGENTS) &&
+      !localTask &&
+      lineage?.kind !== "side_chat" &&
+      !closed,
+    workflows = runtimeCapabilities.includes(SUBAGENT_WORKFLOWS),
+    options = submissionOptions(draftOptions[key]),
+    sandboxMode = draftOptions[key]?.sandboxMode,
+    hasSandbox = runtimeCapabilities.includes("command_sandbox_v1"),
+    needsWorkflows = subagents === "auto" || !!options || !!sandboxMode,
+    modeUnavailable = subagents !== "off" &&
+      (!supportsSubagents || (needsWorkflows && !workflows) || (!!sandboxMode && !hasSandbox)),
+    subagentTicket = supportsSubagents ? subagentTicketFor(run, selected) : null,
+    supervised =
+      run?.session_id === selected &&
+      (run.subagents === "review" || run.subagents === "work" || run.subagents === "auto"),
     writeLocked =
       readOnly ||
       identityLoading ||
@@ -386,6 +414,13 @@ export default function App() {
   }, [renameOpen]);
   const setDraft = (value: string) =>
     setDrafts((old) => ({ ...old, [key]: value }));
+  const chooseSubagents = (mode: SubagentMode) => {
+    if (mode !== subagents) setDraftOptions((old) => ({
+      ...old,
+      [key]: mode === "off" ? {} : { sandboxMode: old[key]?.sandboxMode },
+    }));
+    setDraftModes((old) => ({ ...old, [key]: mode }));
+  };
   const suggestionDisabled =
     closed || lifecycleBlocked || writeLocked || !!localTask || !!draft;
   const fillPrompt = (prompt: string) => {
@@ -481,8 +516,6 @@ export default function App() {
         throw new Error("无法读取当前服务能力，请重新连接。");
       capabilityRef.current = supported.capabilities;
       setRuntimeCapabilities(supported.capabilities);
-      setBoot(value);
-      setNewWorkspace(value.cwd);
       const profiles = value.providers
         ? { providers: value.providers, protocols: value.protocols || [] }
         : await request<{
@@ -491,8 +524,8 @@ export default function App() {
           }>("/providers");
       setProviders(profiles.providers);
       setProtocols(profiles.protocols);
-      const management = await request<RuntimeManagement>("/management");
-      setAgents(management.agents);
+      // Mount the composer with its model identity. Late management reads
+      // must not dismiss an open meter or replace a user's model selection.
       const initial = value.selection || {
         provider_id: profiles.providers[0]?.id || "",
         model: value.model,
@@ -502,6 +535,11 @@ export default function App() {
       selectionCache.current.new = initial;
       selectionRef.current = initial;
       setSelection(initial);
+      setNewWorkspace(value.cwd);
+      setBoot(value);
+      const management = await request<RuntimeManagement>("/management");
+      setAgents(management.agents);
+      setGlobalSandbox(management.sandbox);
       const projectData = await request<{ projects: Project[] }>(
         "/workbench/projects",
       );
@@ -697,7 +735,9 @@ export default function App() {
           // captured scope, but only select it if this view is still current.
           valid: () => true,
           blocked: (id) =>
-            !!draftsRef.current[id] || !!draftFilesRef.current[id]?.length,
+            !!draftsRef.current[id] ||
+            !!draftFilesRef.current[id]?.length ||
+            (draftModesRef.current[id] || "off") !== "off",
           listPage: async (offset) =>
             (
               await request<{ sessions: Session[] }>(
@@ -769,6 +809,16 @@ export default function App() {
           ...old,
           [id]: old[sourceKey] || [],
           [sourceKey]: [],
+        }));
+        setDraftModes((old) => ({
+          ...old,
+          [id]: old[sourceKey] || "off",
+          [sourceKey]: "off",
+        }));
+        setDraftOptions((old) => ({
+          ...old,
+          [id]: old[sourceKey] || {},
+          [sourceKey]: {},
         }));
         setDetail({ ...session, messages: [], runs: [], plan: null });
       }
@@ -861,6 +911,22 @@ export default function App() {
       sid = selected,
       controller = new AbortController();
     let mounted = true;
+    // One delegation can emit a phase, a tool event and several worker events
+    // in a single burst. Read one fresh session snapshot for the burst.
+    let turnRefresh: number | undefined;
+    const syncEvent = () => {
+      const mode = runRef.current?.subagents;
+      if (!mode || mode === "off") {
+        void refresh(sid).catch(report);
+        return;
+      }
+      if (turnRefresh !== undefined) return;
+      turnRefresh = window.setTimeout(() => {
+        turnRefresh = undefined;
+        if (mounted && selectedRef.current === sid && runRef.current?.id === rid)
+          void refresh(sid).catch(report);
+      }, 120);
+    };
     const follow = async () => {
       let failures = 0;
       while (mounted && !controller.signal.aborted) {
@@ -893,13 +959,19 @@ export default function App() {
                   "run.finished",
                   "run.status",
                   "plan.updated",
+                  "task.created",
+                  "task.updated",
+                  "subagents.waiting",
+                  "subagents.joined",
                 ].includes(event.type)
               )
-                void refresh(sid).catch(report);
+                syncEvent();
             },
             controller.signal,
           );
           if (!mounted || selectedRef.current !== sid) return;
+          window.clearTimeout(turnRefresh);
+          turnRefresh = undefined;
           await refresh(sid);
           void refreshSessions().catch(report);
           if (
@@ -928,6 +1000,7 @@ export default function App() {
     void follow();
     return () => {
       mounted = false;
+      window.clearTimeout(turnRefresh);
       controller.abort();
     };
   }, [boot, run?.id, busy, selected, refresh, refreshSessions, report]);
@@ -959,6 +1032,7 @@ export default function App() {
     run?.status,
     run?.budget?.model_requests,
     run?.tool_executions?.length,
+    subagentTicket?.state,
     performanceRevision,
     report,
   ]);
@@ -1058,6 +1132,7 @@ export default function App() {
       compactionActive ||
       writeLocked ||
       !!localTask ||
+      modeUnavailable ||
       closed ||
       (!busy && !providerReady) ||
       requiresReconciliation
@@ -1080,6 +1155,15 @@ export default function App() {
     setError("");
     try {
       const sid = await ensureSession();
+      // The user may have selected this mode before a Runtime downgrade.
+      // Never remove the field and retry their request as an ordinary chat.
+      if (subagents !== "off") {
+        await refreshCapabilities(() => true);
+        if (!capabilityRef.current?.includes(SUBAGENTS) ||
+            (sandboxMode && !capabilityRef.current.includes("command_sandbox_v1")) ||
+            (needsWorkflows && !capabilityRef.current.includes(SUBAGENT_WORKFLOWS)))
+          throw new Error("当前服务不支持子智能体。请更新服务或取消本轮选择。");
+      }
       const attempt = submissions.current.prepare(
         sid,
         text,
@@ -1087,6 +1171,9 @@ export default function App() {
         steer,
         busy,
         wasNew && !explicitChoice ? selectionCache.current[sid] : runSelection,
+        subagents,
+        options,
+        sandboxMode,
       );
       const submitted = await post<Run>(attempt.endpoint, attempt.body);
       submissions.current.accepted(attempt);
@@ -1104,6 +1191,12 @@ export default function App() {
         [sid]: old[sid] === text ? "" : old[sid],
       }));
       setDraftFiles((old) => ({ ...old, [sid]: [] }));
+      if (attempt.endpoint.endsWith("/runs") && subagents !== "off") {
+        setDraftModes((old) =>
+          old[sid] === subagents ? { ...old, [sid]: "off" } : old,
+        );
+        setDraftOptions((old) => ({ ...old, [sid]: {} }));
+      }
       if (wasNew && navigation.current === startedAt)
         setDrafts((old) => ({
           ...old,
@@ -1267,6 +1360,16 @@ export default function App() {
           return next;
         });
         setDraftFiles((old) => {
+          const next = { ...old };
+          delete next[session.id];
+          return next;
+        });
+        setDraftModes((old) => {
+          const next = { ...old };
+          delete next[session.id];
+          return next;
+        });
+        setDraftOptions((old) => {
           const next = { ...old };
           delete next[session.id];
           return next;
@@ -1442,6 +1545,22 @@ export default function App() {
       setActionBusy(false);
     }
   };
+  const respond = (pending: Pending, answer: string | boolean) =>
+    act(async () => {
+      if (selectedRef.current !== selected || runRef.current?.id !== run?.id)
+        return;
+      const approval = pending.kind === "approval";
+      const result = await post<{ accepted: boolean }>(
+        approval
+          ? `/approvals/${enc(pending.id)}/decision`
+          : `/questions/${enc(pending.id)}/answer`,
+        approval ? { approved: answer } : { answer },
+      );
+      if (!result.accepted && selectedRef.current === selected && selected) {
+        await refresh(selected);
+        throw new Error("这项请求已经结束或过期，已刷新当前状态。");
+      }
+    });
   async function preview(artifact: Artifact) {
     if (!selected) return;
     const tab = window.open("about:blank", "_blank");
@@ -1462,7 +1581,7 @@ export default function App() {
     }
   }
   async function makeBranch() {
-    if (!branch || !selected || writeLocked) return;
+    if (!branch || !selected || writeLocked || managedSubagent) return;
     const sourceId = selected;
     const startedAt = navigation.current;
     await act(async () => {
@@ -1497,7 +1616,7 @@ export default function App() {
   };
   const openSideChat = async () => {
     const source = detail;
-    if (!source || writeLocked || sideCreation.current) return;
+    if (!source || writeLocked || managedSubagent || sideCreation.current) return;
     const index = Math.max(0, ...branchBoundaries(source.messages));
     const startedAt = navigation.current;
     const valid = () =>
@@ -1546,10 +1665,27 @@ export default function App() {
       setSideCreating(false);
     }
   };
-  const openWorkspaceSession = async (id: string, saved?: Session) => {
+  const [turnTarget, setTurnTarget] = useState<{session: string; run: string} | null>(null);
+  useLayoutEffect(() => {
+    if (!turnTarget || loading || identityLoading || view !== "chat" || detail?.id !== turnTarget.session) return;
+    const container = conversation.current;
+    const el = container?.querySelector<HTMLElement>(`[data-subagent-turn="${CSS.escape(turnTarget.run)}"]`);
+    if (el && container) {
+      if (el instanceof HTMLDetailsElement) el.open = true;
+      markScrolledUp(true);
+      container.scrollTo({
+        top: container.scrollTop + el.getBoundingClientRect().top - container.getBoundingClientRect().top - 12,
+        behavior: "instant",
+      });
+      (el.querySelector("summary") || el).focus({preventScroll: true});
+    }
+    setTurnTarget(null);
+  }, [turnTarget, loading, identityLoading, view, detail, markScrolledUp]);
+  const openWorkspaceSession = async (id: string, saved?: Session, targetRun?: string) => {
     const ticket = ++workspaceNavigation.current,
       startedAt = ++navigation.current;
     refreshGate.current.invalidate();
+    setTurnTarget(null);
     writableRef.current = false;
     setIdentityLoading(true);
     try {
@@ -1565,6 +1701,8 @@ export default function App() {
         return;
       if (relation.lineage?.kind !== "side_chat") {
         await openSession(id);
+        if (targetRun && ticket === workspaceNavigation.current && selectedRef.current === id)
+          setTurnTarget({session: id, run: targetRun});
         return;
       }
       const session = {
@@ -1636,6 +1774,40 @@ export default function App() {
   const boundaries = branchBoundaries(detail?.messages || []),
     lastBoundary = Math.max(0, ...boundaries);
   const hasHistory = !!detail?.messages.length;
+  const supervisionLinks: SupervisionLinks | undefined =
+    supportsSubagents && runtimeCapabilities.includes(SUBAGENT_DETAILS) &&
+    selected && selected === detail?.id
+      ? {
+          source: selected,
+          openWorker: (id) => void openWorkspaceSession(id),
+          openTask: (id) => { setTaskFocus(id); setView("tasks"); },
+          refresh: () => refresh(selected).catch(report),
+          readOnly: writeLocked,
+          followup: workflows && !busy && !sending && !uploading && !requiresReconciliation && !writeLocked
+            ? (rid, worker, mode) => {
+                setDraftModes((old) => ({ ...old, [key]: mode }));
+                setDraftOptions((old) => ({ ...old, [key]: {
+                  sandboxMode: old[key]?.sandboxMode,
+                  followup: {run_id: rid, worker_id: worker.id}, targetTitle: worker.title,
+                }}));
+                textarea.current?.focus({preventScroll:true});
+              }
+            : undefined,
+        }
+      : undefined;
+  function workingLabel() {
+    if (compactionActive) return "正在生成模型摘要";
+    if (run?.status === "waiting_approval") return "等待你的批准";
+    if (run?.status === "waiting_input") return "有一个问题需要你确认";
+    if (run?.status === "cancelling") return "正在停止任务";
+    if (subagentTicket?.state === "waiting") return "子智能体需要你处理待办";
+    if (subagentTicket?.state === "working" || subagentTicket?.state === "queued")
+      return "正在等待子智能体";
+    if (subagentTicket?.state === "completed") return "正在汇总子智能体的结果";
+    if (phase === "executing_tools") return "正在执行工具";
+    if (phase === "compacting") return "正在整理上下文";
+    return "正在处理你的任务";
+  }
 
   if (!boot)
     return (
@@ -1775,6 +1947,7 @@ export default function App() {
             renderSessions={(project) => (
               <WorkspaceSessionRows
                 sessions={workspaceSessions(filtered, projects, project)}
+                searching={!!sessionQuery}
                 selected={selected}
                 pending={lifecycleTarget}
                 selectedBlocked={lifecycleBlocked}
@@ -1984,7 +2157,7 @@ export default function App() {
                   <SessionActions
                     key={detail.id}
                     session={detail}
-                    onSideChat={() => void openSideChat()}
+                    onSideChat={managedSubagent ? undefined : () => void openSideChat()}
                     sideChatDisabled={writeLocked || !!lifecycleTarget}
                     sideChatBusy={sideCreating}
                     disabled={lifecycleBlocked}
@@ -2083,7 +2256,7 @@ export default function App() {
               selected={selected}
               sourceWritable={!writeLocked && !readOnly && !localTask}
               ensureSession={ensureSession}
-              onOpenSession={(id) => void openWorkspaceSession(id)}
+              onOpenSession={(id, rid) => void openWorkspaceSession(id, undefined, rid)}
               agents={agents}
               initialTicketId={taskFocus}
               onOpenGithub={
@@ -2258,10 +2431,13 @@ export default function App() {
                         )}
                         <Conversation
                           records={detail?.messages || []}
+                          turns={detail?.subagent_turns}
+                          failedWorkerRun={managedSubagent ? localTask?.failed_run_id : undefined}
+                          supervision={supervisionLinks}
                           stream={stream}
                           runId={run?.id || null}
                           busy={busy}
-                          readOnly={writeLocked || sideCreating}
+                          readOnly={writeLocked || sideCreating || managedSubagent}
                           onBranch={(index) => {
                             if (writeLocked) return;
                             setBranch({ index });
@@ -2269,6 +2445,26 @@ export default function App() {
                           }}
                           report={report}
                         />
+                        {subagentTicket && (
+                          <SubagentProgress
+                            key={subagentTicket.id}
+                            ticket={subagentTicket}
+                            links={supervisionLinks}
+                            live={busy}
+                            disabled={
+                              !busy ||
+                              actionBusy ||
+                              writeLocked ||
+                              run?.status === "cancelling" ||
+                              requiresReconciliation
+                            }
+                            openTask={(id) => {
+                              setTaskFocus(id);
+                              setView("tasks");
+                            }}
+                            respond={respond}
+                          />
+                        )}
                         {busy && !stream && (
                           <div className="working-line">
                             <span className="thinking-dots">
@@ -2276,44 +2472,30 @@ export default function App() {
                               <i />
                               <i />
                             </span>
-                            <span>
-                              {compactionActive
-                                ? "正在生成模型摘要"
-                                : run?.status === "waiting_approval"
-                                  ? "等待你的批准"
-                                  : run?.status === "waiting_input"
-                                    ? "有一个问题需要你确认"
-                                    : phase === "executing_tools"
-                                      ? "正在执行工具"
-                                      : phase === "compacting"
-                                        ? "正在整理上下文"
-                                        : "正在处理你的任务"}
-                            </span>
+                            <span>{workingLabel()}</span>
                           </div>
                         )}
                         {run?.pending_requests?.map((p) => (
                           <PendingCard
                             key={p.id}
                             pending={p}
+                            subagentMode={run.subagents}
+                            subagentSandbox={run.subagent_sandbox}
+                            choices={run.subagent_choices}
+                            followup={!!run.subagent_options?.followup}
+                            verify={run.subagent_options?.verify}
+                            savePlan={workflows && supervised && !writeLocked ? async (plan) => {
+                              const latest = runRef.current;
+                              if (!selected || selectedRef.current!==selected || !writableRef.current ||
+                                  latest?.id!==run.id || !latest.pending_requests?.some((entry)=>entry.id===p.id))
+                                throw new Error("本次审批已结束，请重新读取。");
+                              const result = await post<{accepted:boolean}>(`/approvals/${enc(p.id)}/decision`,
+                                {approved:true,subagent_plan:plan});
+                              void refresh(selected).catch(report);
+                              if (!result.accepted) throw new Error("审批已过期，未派发修改后的计划。");
+                            } : undefined}
                             busy={actionBusy || writeLocked}
-                            submit={(answer) =>
-                              act(async () => {
-                                const result = await post<{
-                                  accepted: boolean;
-                                }>(
-                                  p.kind === "approval"
-                                    ? `/approvals/${enc(p.id)}/decision`
-                                    : `/questions/${enc(p.id)}/answer`,
-                                  p.kind === "approval"
-                                    ? { approved: answer }
-                                    : { answer },
-                                );
-                                if (!result.accepted)
-                                  throw new Error(
-                                    "这项请求已经结束或过期，已刷新当前状态。",
-                                  );
-                              })
-                            }
+                            submit={(answer) => respond(p, answer)}
                           />
                         ))}
                         {!busy &&
@@ -2328,8 +2510,10 @@ export default function App() {
                                     ? RECONCILIATION_NOTICE
                                     : run?.status === "cancelled"
                                       ? "任务已停止，已完成的操作和对话仍会保留。"
-                                      : run?.error ||
-                                        "这次任务未完整完成。你可以补充信息后开始新的请求。"}
+                                      : supervised && subagentTicket?.state === "failed"
+                                        ? "部分子任务没有完成，请查看任务详情和已取得的结果。"
+                                        : run?.error ||
+                                            "这次任务未完整完成。你可以补充信息后开始新的请求。"}
                                 </p>
                               </div>
                             </div>
@@ -2440,9 +2624,19 @@ export default function App() {
                       <div>
                         <strong>这是任务的工作对话</strong>
                         <p>
-                          在任务看板补充要求或取消工作；这里保留执行过程、批准和提问。
+                          {localTask.retired
+                            ? "来源对话已删除。子智能体已退役，仅保留执行记录。"
+                            : managedSubagent
+                              ? "这是本轮子智能体的执行记录。请在来源对话中继续工作。"
+                              : "在任务看板补充要求或取消工作；这里保留执行过程、批准和提问。"}
                         </p>
-                        <button
+                        {managedSubagent && !localTask.retired && localTask.source_session_id && (
+                          <button className="text-button" onClick={() =>
+                            void openWorkspaceSession(localTask.source_session_id!, undefined, localTask.parent_run_id)}>
+                            返回来源对话 <Icon name="chevron" size={14} />
+                          </button>
+                        )}
+                        {!localTask.retired && <button
                           className="text-button"
                           onClick={() => {
                             setTaskFocus(localTask.ticket_id);
@@ -2451,7 +2645,7 @@ export default function App() {
                         >
                           返回所属任务
                           <Icon name="chevron" size={14} />
-                        </button>
+                        </button>}
                       </div>
                     </div>
                   )}
@@ -2460,6 +2654,11 @@ export default function App() {
                     className={`composer chat-composer ${closed || writeLocked ? "disabled" : ""}`}
                     onSubmit={submit}
                   >
+                    {modeUnavailable && (
+                      <p className="subagent-unavailable" role="alert">
+                        当前对话或服务不支持子智能体，请更新服务或取消本轮选择。
+                      </p>
+                    )}
                     {chosenFiles.length > 0 && (
                       <div className="draft-attachments">
                         {chosenFiles.map((file) => (
@@ -2475,15 +2674,20 @@ export default function App() {
                               type="button"
                               aria-label={`移除 ${file.filename}`}
                               disabled={writeLocked}
-                              onClick={() =>
+                              onClick={() => {
+                                setDraftOptions((old) => ({
+                                  ...old,
+                                  [key]: {...old[key],share_attachments:old[key]?.share_attachments?.filter(
+                                    (id) => id !== file.attachment_id)},
+                                }));
                                 setDraftFiles((old) => ({
                                   ...old,
                                   [key]: (old[key] || []).filter(
                                     (f) =>
                                       f.attachment_id !== file.attachment_id,
                                   ),
-                                }))
-                              }
+                                }));
+                              }}
                             >
                               <Icon name="close" size={13} />
                             </button>
@@ -2521,10 +2725,24 @@ export default function App() {
                     <div className="composer-toolbar">
                       <div className="composer-tools">
                         <ComposerMenu
+                          key={key}
                           onUpload={() => fileInput.current?.click()}
                           onCompact={() => void compact()}
                           onSummarize={() => void compact("semantic")}
                           onSkills={() => void openSkills()}
+                          subagents={subagents}
+                          workflows={workflows}
+                          onSubagents={
+                            supportsSubagents &&
+                            !busy &&
+                            !sending &&
+                            !uploading &&
+                            !compactionActive &&
+                            !writeLocked &&
+                            !requiresReconciliation
+                              ? chooseSubagents
+                              : undefined
+                          }
                           canCompact={
                             !!selected &&
                             hasHistory &&
@@ -2583,6 +2801,30 @@ export default function App() {
                           </select>
                         )}
                         {uploading && <Spinner />}
+                        {subagents !== "off" && (
+                          <div className="subagent-chip">
+                            {workflows ? (
+                              <button type="button" aria-label="配置本轮子智能体" title="设置角色、分工和共享附件"
+                                onClick={() => setEditingTurn(key)} disabled={busy || sending || uploading || writeLocked}>
+                                <Icon name="branch" size={14} />
+                                <span>{draftOptions[key]?.targetTitle
+                                  ? `${subagents === "work" ? "继续执行" : "只读补查"} · ${draftOptions[key].targetTitle}`
+                                  : `子智能体 · ${subagentLabels[subagents]}`}{sandboxMode === "read-only"
+                                    ? " · 只读上限" : sandboxMode || (options && !options.followup) ? " •" : ""}</span>
+                                <Icon name="down" size={12} />
+                              </button>
+                            ) : <span>子智能体 · {subagentLabels[subagents]}</span>}
+                            <button
+                            type="button"
+                            aria-label="取消本轮子智能体"
+                            title="仅本轮启用子智能体，点击取消"
+                            disabled={writeLocked || sending || uploading}
+                            onClick={() => chooseSubagents("off")}
+                          >
+                            <Icon name="close" size={12} />
+                            </button>
+                          </div>
+                        )}
                         {selection.selected_skill && (
                           <button
                             type="button"
@@ -2664,6 +2906,7 @@ export default function App() {
                             closed ||
                             writeLocked ||
                             (!draft.trim() && !chosenFiles.length) ||
+                            modeUnavailable ||
                             (!busy && !providerReady) ||
                             requiresReconciliation
                           }
@@ -2816,7 +3059,9 @@ export default function App() {
                   ) : run ? (
                     <>
                       <Status status={run.status} />
-                      <div className="section-label">此次执行</div>
+                      <div className="section-label">
+                        {supervised ? "本轮主智能体" : "此次执行"}
+                      </div>
                       <dl className="metric-list">
                         <dt>模型请求</dt>
                         <dd>{run.budget?.model_requests ?? "—"}</dd>
@@ -2857,7 +3102,12 @@ export default function App() {
                       >
                         刷新执行轨迹
                       </button>
-                      {performance && <ExecutionTimeline value={performance} />}
+                      {performance && performanceFor.current === run.id && (
+                        <ExecutionTimeline
+                          value={performance}
+                          supervised={supervised}
+                        />
+                      )}
                       <div className="section-label">工具执行</div>
                       {run.tool_executions?.length ? (
                         run.tool_executions.map((t) => (
@@ -2883,7 +3133,7 @@ export default function App() {
                         <p className="fine-print">此次运行还没有工具记录。</p>
                       )}
                       <div className="inspector-bottom">
-                        {hasHistory && (
+                        {hasHistory && !managedSubagent && (
                           <button
                             className="button secondary"
                             onClick={() => {
@@ -2959,6 +3209,15 @@ export default function App() {
           ))}
         </div>
       </main>
+      {editingTurn === key && workflows && supportsSubagents && subagents !== "off" && !busy && (
+        <TurnSettings mode={subagents} value={draftOptions[key] || {}} files={chosenFiles}
+          sandbox={hasSandbox ? globalSandbox : undefined}
+          onClose={() => setEditingTurn(null)}
+          onSave={(value) => {
+            setDraftOptions((old) => ({...old,[key]:value}));
+            setEditingTurn(null);
+          }} />
+      )}
       {settings && (
         <Suspense
           fallback={
@@ -2973,8 +3232,10 @@ export default function App() {
         >
           <ProviderSettings
             selected={selected}
+            subagentProvider={workflows ? selection.provider_id : undefined}
             onManagementChanged={(value) => {
               setAgents(value.agents);
+              setGlobalSandbox(value.sandbox);
               if (!selectedRef.current && !newSelectionExplicit.current) {
                 const agent = value.agents.find((item) => item.id === newAgent);
                 if (agent) {
@@ -3099,7 +3360,7 @@ export default function App() {
           </div>
         </Modal>
       )}
-      {branch && (
+      {branch && !managedSubagent && (
         <Modal title="从这里创建分支" onClose={() => setBranch(null)}>
           <p className="modal-description">
             保留前 {branch.index}{" "}

@@ -7,11 +7,14 @@ import dataclasses
 import hashlib
 import json
 import time
+from functools import partial
 
 from jsonschema import Draft202012Validator
 
 from aster.domain import ToolCall, ToolContext, ToolResult, ToolSpec, to_dict
 from aster.policy import ApprovalBroker, PermissionPolicy
+from aster.policy.approval import ApprovalWithdrawn, ApprovedPlan
+from aster.sandbox.policy import COMMANDS, WORKSPACE_TOOLS, WORKSPACE_WRITES
 from aster.state import StateError, Store
 from aster.state.store import dumps
 from aster.tools.registry import Registry
@@ -46,6 +49,21 @@ class Dispatcher:
         self.background_tasks: set[asyncio.Task] = set()
 
     @staticmethod
+    def _sandbox_denial(context: ToolContext, call: ToolCall):
+        sandbox = context.services.get("sandbox")
+        if sandbox is None or (call.name not in WORKSPACE_TOOLS and
+                               not (call.name == "http_request" and call.arguments.get("body_from_file"))):
+            return None
+        if reason := sandbox.denial(call.name, call.arguments):
+            return rejected(reason, "permission")
+        if guard := context.services.get("sandbox_guard"):
+            try:
+                guard(call.name)
+            except (OSError, ValueError, TypeError, StateError):
+                return rejected("Sandbox authority changed before dispatch", "permission")
+        return None
+
+    @staticmethod
     def _task_denial(context: ToolContext, tool=None):
         guard = context.services.get("task_guard")
         if guard is None:
@@ -63,7 +81,15 @@ class Dispatcher:
                 return rejected("Reader Workers can only execute read operations", "permission")
         return None
 
-    async def _admit(self, call: ToolCall, context: ToolContext):
+    def _human_context(self, context):
+        """Only serialized admission or the built-in question may yield a slot."""
+        lease = context.services.get("subagent_capacity")
+        if (not lease or not lease.held or self.background_tasks
+                or self.store.has_unresolved(context.session_id)):
+            return context
+        return dataclasses.replace(context, services={**context.services, "human_wait_slot": lease})
+
+    async def _admit(self, call: ToolCall, context: ToolContext, *, reviewed_digest=None):
         if context.cancel.is_set():
             return None, rejected("Cancelled before execution", "cancelled")
         if steering(context):
@@ -86,7 +112,7 @@ class Dispatcher:
             if not isinstance(spec, ToolSpec) or spec.name != tool.spec.name or spec.parameters != tool.spec.parameters:
                 return None, rejected("Tool classifier returned an invalid execution contract", "permission")
             tool = EffectiveTool(tool, spec)
-        if denial := self._task_denial(context, tool):
+        if denial := self._task_denial(context, tool) or self._sandbox_denial(context, call):
             return None, denial
         decision = self.policy.evaluate(tool.spec, call, context)
         if decision.action == "deny":
@@ -109,15 +135,25 @@ class Dispatcher:
             if not isinstance(spec, ToolSpec) or spec.name != original_tool.spec.name or spec.parameters != original_tool.spec.parameters:
                 return None, rejected("Tool classifier returned an invalid post-hook execution contract", "permission")
             tool = EffectiveTool(original_tool, spec)
-        if denial := self._task_denial(context, tool):
+        if denial := self._task_denial(context, tool) or (hooks and self._sandbox_denial(context, call)):
             return None, denial
         decision = self.policy.evaluate(tool.spec, call, context)
         if decision.action == "deny":
             return None, rejected(decision.reason, "permission")
+        if (call.name == "task_delegate" and (owner := context.services.get("subagent_run"))
+                and (decision.action == "ask" or owner.options.get("verify"))):
+            count = len(call.arguments["workers"])
+            if count + int(owner.options.get("verify", False)) > owner.tasks.settings()["max_workers"]:
+                reason = ("Reserve one worker slot for independent verification"
+                          if owner.options.get("verify") else "Too many workers for this Runtime")
+                return None, rejected(reason, "worker_limit")
         # Bind the approval request to the arguments validated after pre-tool hooks.
         # The displayed request and its digest must describe the same proposed action.
         approved_digest = hashlib.sha256(dumps(call.arguments).encode()).hexdigest()
-        if decision.action == "ask":
+        if reviewed_digest is not None:
+            if reviewed_digest != approved_digest:
+                return None, rejected("The edited plan changed during revalidation", "permission")
+        elif decision.action == "ask":
             task_interaction = context.services.get("task_interaction_guard")
             if self.approvals is None or (context.services.get("unattended", False) and not callable(task_interaction)):
                 return None, rejected("Approval is required but no attended approval channel is available", "permission")
@@ -126,11 +162,31 @@ class Dispatcher:
                     task_interaction()
                 except (StateError, KeyError, ValueError, TypeError, OSError):
                     return None, rejected("The supervising task cannot receive this approval", "permission")
-            approved = await self.approvals.approve({"tool_name": call.name, "tool_call_id": call.id,
-                                                   "arguments": call.arguments, "arguments_hash": approved_digest,
-                                                   "reason": decision.reason}, context)
+            request = {"tool_name": call.name, "tool_call_id": call.id, "arguments": call.arguments,
+                       "arguments_hash": approved_digest, "reason": decision.reason, "risk": tool.spec.risk}
+            if call.name == "task_delegate" and (owner := context.services.get("subagent_run")):
+                request.update(editable=True, subagent_mode=owner.mode)
+            sandbox = context.services.get("sandbox")
+            if sandbox and call.name in COMMANDS | WORKSPACE_WRITES:
+                request["sandbox"] = {"mode": sandbox.mode, "network_access": sandbox.network_access}
+            if steering(context):
+                return None, rejected("New user instructions arrived before approval", "steered")
+            try:
+                approved = await self.approvals.approve(request, self._human_context(context))
+            except ApprovalWithdrawn:
+                return None, rejected("New user instructions withdrew the pending approval", "steered")
             if not approved:
                 return None, rejected("Approval was denied, cancelled or expired", "permission")
+            if isinstance(approved, ApprovedPlan):
+                if request.get("editable") is not True or call.name != "task_delegate":
+                    return None, rejected("This tool does not support a revised plan", "permission")
+                # The original assistant message is already immutable. Run the
+                # complete admission chain again for the actual human decision.
+                edited = ToolCall(call.id, call.name, copy.deepcopy(approved.arguments))
+                admitted, denial = await self._admit(edited, context, reviewed_digest=approved.digest)
+                if denial is None:
+                    call.arguments = copy.deepcopy(edited.arguments)
+                return admitted, denial
             if callable(task_interaction):
                 try:
                     task_interaction()
@@ -147,7 +203,7 @@ class Dispatcher:
         return tool, None
 
     async def execute(self, calls: list[ToolCall], context: ToolContext) -> list[ToolResult]:
-        results = [rejected("Not executed because an earlier call stopped this batch", "cancelled") for _ in calls]
+        results: list[ToolResult | None] = [None] * len(calls)
         # Keep admission in order. A side-effecting call is a barrier between read batches.
         pending: list[tuple[int, ToolCall, object]] = []
         stopped = False
@@ -208,7 +264,13 @@ class Dispatcher:
             if not admitted.spec.concurrency_safe:
                 await flush()
         await flush()
-        return results
+        # A correction can supersede the rest of a batch. Keep all actual
+        # results, including explicit denials and uncertain dispatches.
+        withdrawn = not stopped and not context.cancel.is_set() and steering(context)
+        return [result if result is not None else
+                rejected("New user instructions arrived before dispatch", "steered") if withdrawn else
+                rejected("Not executed because an earlier call stopped this batch", "cancelled")
+                for result in results]
 
     async def _execute_one(self, tool, call: ToolCall, context: ToolContext) -> ToolResult:
         resource = tool.spec.resource
@@ -227,7 +289,7 @@ class Dispatcher:
             return rejected("Cancelled while waiting for a resource", "cancelled")
         if steering(context):
             return rejected("New user instructions arrived before dispatch", "steered")
-        if denial := self._task_denial(context, tool):
+        if denial := self._task_denial(context, tool) or self._sandbox_denial(context, call):
             return denial
         # Other concurrently running calls may legitimately be dispatching. Only
         # terminal unknown entries are a barrier here; admission checks pre-batch state.
@@ -255,13 +317,23 @@ class Dispatcher:
         child = dataclasses.replace(context, cancel=child_cancel, services={
             **context.services, "tool_execution_id": execution_id, "tool_call_id": call.id,
         })
+        if call.name == "ask_user_question" and not tool.spec.concurrency_safe:
+            from aster.tools.interaction import AskUserQuestionTool
+            if isinstance(tool, AskUserQuestionTool):
+                child = self._human_context(child)
         async def invoke():
             if denial := self._task_denial(child, tool):
                 return denial
             observer = context.services.get("read_observer")
             cached = await observer.cached(call) if observer and tool.spec.risk == "read" else None
-            if denial := self._task_denial(child, tool):
+            if context.cancel.is_set() or child.cancel.is_set():
+                return rejected("Cancelled before tool invocation", "cancelled")
+            if denial := self._task_denial(child, tool) or self._sandbox_denial(child, call):
                 return denial
+            if guard := child.services.get("sandbox_guard"):
+                # The process supervisor revalidates the specific tool after
+                # native setup. This must also cover read-only parser workers.
+                child.services["sandbox_guard"] = partial(guard, call.name, launch=True)
             return cached if cached is not None else await tool.execute(call.arguments, child)
 
         task = asyncio.create_task(invoke(), name=f"aster-tool-{call.id}")

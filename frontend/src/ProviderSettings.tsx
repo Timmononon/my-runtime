@@ -5,6 +5,7 @@ import { Empty, Modal, Spinner } from "./ui";
 import type { ModelProvider, ProviderModel, ProviderProtocol } from "./types";
 import type { ReactNode } from "react";
 import RuntimeSettings from "./RuntimeSettings";
+import { SubagentProfiles } from "./SubagentOptions";
 import type { RuntimeManagement } from "./types";
 
 const protocolEfforts = (protocol: string) =>
@@ -124,6 +125,7 @@ export default function ProviderSettings({
   archive,
   onManagementChanged,
   selected,
+  subagentProvider,
 }: {
   onClose: () => void;
   onChanged: (
@@ -134,6 +136,7 @@ export default function ProviderSettings({
   archive: ReactNode;
   onManagementChanged: (value: RuntimeManagement) => void;
   selected: string | null;
+  subagentProvider?: string;
 }) {
   const [section, setSection] = useState("providers");
   const [providers, setProviders] = useState<ModelProvider[]>([]),
@@ -323,6 +326,7 @@ export default function ProviderSettings({
           </button>
           {[
             ["agents", "Agents", "chat"],
+            ...(subagentProvider !== undefined ? [["subagents", "子智能体角色", "branch"]] : []),
             ["mcp", "MCP 服务", "grid"],
             ["hooks", "Hooks", "bolt"],
             ["permissions", "工具权限", "shield"],
@@ -350,6 +354,7 @@ export default function ProviderSettings({
                 providers: "模型提供商",
                 archive: "已归档",
                 agents: "Agents",
+                subagents: "子智能体角色",
                 mcp: "MCP 服务",
                 hooks: "Hooks",
                 permissions: "工具权限",
@@ -360,6 +365,8 @@ export default function ProviderSettings({
         >
           {section === "archive" ? (
             archive
+          ) : section === "subagents" ? (
+            <SubagentProfiles provider={providers.find((item) => item.id === subagentProvider)}/>
           ) : section !== "providers" ? (
             <RuntimeSettings
               selected={selected}

@@ -22,6 +22,7 @@ from aster.domain import ToolContext
 from aster.mcp.client import MCPClient, MCPServerConfig
 from aster.packages.manager import SkillPackageManager
 from aster.platform.processes import ProcessSupervisor
+from aster.sandbox import SandboxPolicy
 from aster.tools.documents import DocumentTool
 from aster.tools.files import build_file_tools
 from aster.tools.images import ImageTool
@@ -208,6 +209,9 @@ async def validate(output: Path, report: Path, *, browser=False):
 
         pdf = output / "source.pdf"
         make_pdf(pdf)
+        # The offline cross-platform fixture generates this single PDF itself.
+        # Explicit host authorization never depends on an MXC availability probe.
+        context.services["sandbox"] = SandboxPolicy("danger-full-access", True, Path(directory), (output,))
         supervisor = ProcessSupervisor()
         try:
             text = await DocumentTool(supervisor, "pdf").execute({"path": "source.pdf"}, context)

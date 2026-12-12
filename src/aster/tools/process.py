@@ -1,17 +1,41 @@
 from __future__ import annotations
 
 import base64
+import math
+import os
 import shlex
 import shutil
 import subprocess
 import uuid
+from pathlib import Path
 
 from jsonschema import validate
 
 from aster.domain import ToolContext, ToolResult, ToolSpec
 from aster.platform.filesystem import scoped_path
 from aster.platform.processes import ProcessSupervisor
-from aster.tools.files import TEXT, failure, schema
+from aster.sandbox import SandboxPolicy
+from aster.sandbox.paths import workspace_path
+from aster.tools.files import TEXT, schema
+
+
+def _host_executable(executable: str, cwd: Path) -> str:
+    """Resolve an explicit full-access command without Windows' implicit current-directory search."""
+    if os.name != "nt":
+        found = shutil.which(executable)
+        if found:
+            return found
+        raise FileNotFoundError
+    suffix = "" if Path(executable).suffix else ".exe"
+    binary = Path(executable + suffix)
+    if binary.is_absolute() or binary.parent != Path(".") or any(c in executable for c in "\\/"):
+        options = [cwd / binary]
+    else:
+        options = [Path(item) / binary for item in os.get_exec_path() if Path(item).is_absolute()]
+    for candidate in options:
+        if candidate.is_file():
+            return str(candidate.resolve(strict=True))
+    raise FileNotFoundError
 
 
 class ProcessTool:
@@ -33,31 +57,55 @@ class ProcessTool:
                              schema(properties, required), risk="execute", timeout_seconds=3615, resource="process")
 
     async def execute(self, arguments: dict, context: ToolContext) -> ToolResult:
+        policy = context.services.get("sandbox")
+        data = {}
+
+        def reject(message: str, category: str = "permission") -> ToolResult:
+            return ToolResult(message, True, category, "not_executed", data=data)
+
         try:
             validate(arguments, self.spec.parameters)
-            cwd = scoped_path(arguments.get("cwd", str(context.cwd)), context, must_exist=True)
+            if self.shell and arguments["backend"] == "wsl" and (
+                    not arguments.get("distribution") or not arguments.get("linux_cwd", "").startswith("/")):
+                return reject("WSL requires explicit distribution and absolute linux_cwd", "validation")
+            if not isinstance(policy, SandboxPolicy):
+                return reject("A captured command sandbox policy is required")
+            data["sandbox"] = {"mode": policy.mode, "backend": "mxc" if policy.restricted else "host",
+                               "network_access": policy.network_access}
+            if reason := policy.denial(self.spec.name, arguments):
+                return reject(reason)
+            if context.cancel.is_set():
+                return reject("Cancelled before command preparation", "cancelled")
+            raw_cwd = arguments.get("cwd", str(context.cwd))
+            cwd = (workspace_path(policy, raw_cwd, context.cwd, must_exist=True, write=False)
+                   if policy.restricted else scoped_path(raw_cwd, context, must_exist=True))
             # Resolve the scoped working path before validating it as a directory.
             # A readable file path is not a valid child process working directory.
             if not cwd.is_dir():
-                raise ValueError("cwd must be a directory")
+                return reject("cwd must be a directory", "validation")
             on_cancel = None
             if self.shell:
                 backend = arguments["backend"]
                 if backend in {"powershell7", "powershell51"}:
-                    executable = shutil.which("pwsh" if backend == "powershell7" else "powershell")
-                    if not executable:
-                        raise ValueError(f"Requested shell is unavailable: {backend}; no implicit fallback")
+                    executable = "pwsh" if backend == "powershell7" else "powershell"
                     script = ("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
-                              "$OutputEncoding = [Console]::OutputEncoding; $ErrorActionPreference='Stop';\n"
-                              + arguments["script"])
+                              "$OutputEncoding = [Console]::OutputEncoding; $ErrorActionPreference='Stop';\n")
+                    if policy.restricted:
+                        # Windows PowerShell can choose C:\ when the working directory has a
+                        # denied ancestor. Bind only the actual child cwd, never a parent.
+                        script += (
+                            "if ((Get-Location).ProviderPath -ne [Environment]::CurrentDirectory) { "
+                            "New-PSDrive -Name Aster -PSProvider FileSystem "
+                            "-Root ([Environment]::CurrentDirectory) | Out-Null; "
+                            "Set-Location -LiteralPath 'Aster:/'; "
+                            "if ((Get-Location).ProviderPath.TrimEnd([char]92) -ne [Environment]::CurrentDirectory) "
+                            "{ throw 'Sandbox working directory unavailable' } }\n"
+                        )
+                    script += arguments["script"]
                     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
                     argv = [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
                 else:
-                    if not arguments.get("distribution") or not arguments.get("linux_cwd", "").startswith("/"):
-                        raise ValueError("WSL requires explicit distribution and absolute linux_cwd")
-                    executable = shutil.which("wsl")
-                    if not executable:
-                        raise ValueError("WSL is not installed")
+                    executable = _host_executable("wsl", cwd)
                     script = arguments["script"]
                     if arguments.get("conda_environment"):
                         script = shlex.quote(arguments.get("conda_executable", "conda")) + \
@@ -84,29 +132,52 @@ class ProcessTool:
                     on_cancel = cleanup
             else:
                 argv = [arguments["executable"], *arguments["argv"]]
-            # Environment overrides belong to this invocation; the supervisor copies the parent environment.
-            # Skill-scoped additions reach the child without changing Runtime-wide variables.
+            if any("\0" in value for value in argv) or not math.isfinite(arguments.get("timeout", 60)):
+                return reject("Invalid command or timeout", "validation")
+            if not policy.restricted:
+                argv[0] = _host_executable(argv[0], cwd)
             environment = dict(arguments.get("env", {}))
             scope = context.services.get("skill_scope")
-            if scope:
-                environment = scope.environment(environment, skill_name=arguments.get("skill_name"))
+            if skill := arguments.get("skill_name"):
+                if scope is None:
+                    return reject("Command requires an activated Skill")
+                if policy.restricted:
+                    scope.check_command_environment(skill)
+                else:
+                    # Environment overrides belong to this invocation; the supervisor copies the parent environment.
+                    # Skill-scoped additions reach the child without changing Runtime-wide variables.
+                    environment = scope.environment(environment, skill_name=skill)
+            encoding = arguments.get("encoding", "utf-8")
+            b"test".decode(encoding, errors="replace")
+        except PermissionError:
+            return reject("Sandbox workspace or Skill environment access denied")
+        except FileNotFoundError:
+            return reject("Requested command or workspace was not found", "validation")
+        except Exception:  # noqa: BLE001 - validators can echo command arguments and secret values
+            return reject("Invalid command, environment, encoding or working directory", "validation")
+        try:
             result = await self.supervisor.run(argv, cwd=cwd, artifact_dir=context.artifact_dir,
                                                cancel=context.cancel, env=environment,
                                                timeout=arguments.get("timeout", 60),
-                                               encoding=arguments.get("encoding", "utf-8"), on_cancel=on_cancel,
+                                               encoding=encoding, on_cancel=on_cancel, sandbox=policy,
+                                               sandbox_guard=context.services.get("sandbox_guard"),
                                                session_id=context.session_id)
             for item in result.artifacts:
                 item.update(session_id=context.session_id, run_id=context.run_id, mime_type="text/plain")
-            category = "cancelled" if result.cancelled else "timeout" if result.timed_out else "process"
+            category = ("cancelled" if result.cancelled else "timeout" if result.timed_out else
+                        "sandbox" if policy.restricted and result.not_executed else "process")
             # Cancellation and timeout remain failures even if a child reports exit code zero.
             # A started interrupted process can have effects whose outcome is still unknown.
-            failed = result.cancelled or result.timed_out or result.error or result.exit_code != 0
+            failed = (result.cancelled or result.timed_out or result.error or result.exit_code != 0
+                      or result.unknown or result.not_executed)
+            uncertain = result.unknown or (result.pid and (result.cancelled or result.timed_out or result.error))
+            outcome = "unknown" if uncertain else "not_executed" if result.not_executed else "known"
             return ToolResult(f"exit_code={result.exit_code}; elapsed={result.duration:.2f}s\n"
                               f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
                               + (f"\nerror: {result.error}" if result.error else ""), bool(failed),
                               category if failed else None,
-                              "unknown" if result.pid and (result.cancelled or result.timed_out or result.error) else "known",
-                              result.artifacts, {"exit_code": result.exit_code, "pid": result.pid,
+                              outcome, result.artifacts, {**data, "exit_code": result.exit_code, "pid": result.pid,
                                                  "cancelled": result.cancelled, "timed_out": result.timed_out})
-        except Exception as exc:  # noqa: BLE001 - tool boundary serializes failures
-            return failure(exc)
+        except Exception:  # noqa: BLE001 - a failure after dispatch never proves absence of effects
+            return ToolResult("Command supervision failed. Verify effects before proceeding.",
+                              True, "process", "unknown", data=data)

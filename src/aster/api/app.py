@@ -8,6 +8,7 @@ import os
 import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -15,6 +16,17 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from aster import __version__
+from aster.api.subagents import (
+    SubagentOptions,
+    SupervisedExecution,
+    check_supervised_execution,
+    create_subagents_router,
+    session_worker,
+    session_worker_detail,
+    supervised_turns,
+    visible_choices,
+    visible_options,
+)
 from aster.api.web import (
     COOKIE_NAME,
     PERMANENT_DELETE_CAPABILITIES,
@@ -25,6 +37,7 @@ from aster.api.web import (
     request_origin,
 )
 from aster.domain import ToolResult, to_dict
+from aster.sandbox.policy import cap_sandbox
 from aster.service import ConfigurationError, RunCoordinator
 from aster.state import StateError
 
@@ -34,7 +47,35 @@ MANAGEMENT_CAPABILITIES = ("management_v1", "mcp_health_v1", "automation_selecti
                            "memory_auto_capture_v1", "local_tasks_v1", "github_sources_v1", "task_triage_v1",
                            "task_triage_binary_v1", "github_tool_sources_v1", "task_worker_interactions_v1",
                            "feishu_cli_status_v1", "feishu_task_sources_v1", "execution_reconciliation_status_v1",
-                           "desktop_workbench_v1")
+                           "desktop_workbench_v1", "subagents_v1", "command_sandbox_v1", "subagent_details_v1",
+                           "subagent_workflows_v2")
+
+
+def _subagent_progress(coordinator, run, mode):
+    """Expose only the current run's ticket and its bound human requests."""
+    try:
+        ticket = coordinator.tasks.subagent_ticket(run["id"])
+    except (KeyError, StateError):
+        # The delegated tool's receipt may not have committed yet.
+        return None
+    if (not ticket or ticket.get("parent_run_id") != run["id"]
+            or ticket.get("source_session_id") != run["session_id"]):
+        return None
+    workers = []
+    for worker in ticket["workers"]:
+        if mode in ("review", "auto") and worker["role"] != "reader":
+            return None
+        item = {key: worker[key] for key in ("id", "title", "role", "state", "session_id", "run_id")}
+        item["pending_requests"] = [
+            {key: request[key] for key in ("id", "kind", "state", "payload")}
+            for request in worker["pending_requests"]
+            if worker["run_id"] and request["run_id"] == worker["run_id"]
+            and request["session_id"] == worker["session_id"] and request["state"] == "pending"
+            and request["kind"] in {"question", "approval"}
+        ]
+        workers.append(item)
+    fields = ("id", "source_session_id", "parent_run_id", "title", "state", "attention")
+    return {**{key: ticket[key] for key in fields}, "workers": workers}
 
 
 def load_api_token(data_dir: Path) -> str:
@@ -81,6 +122,9 @@ class RunRequest(Body):
     model: str | None = Field(default=None, max_length=200)
     reasoning_effort: str | None = Field(default=None, max_length=30)
     selected_skill: str | None = Field(default=None, max_length=128)
+    subagents: Literal["off", "auto", "review", "work"] = "off"
+    subagent_options: SubagentOptions | None = None
+    sandbox_mode: Literal["read-only", "workspace-write"] | None = None
 
 
 class UserMessage(Body):
@@ -91,7 +135,8 @@ class UserMessage(Body):
 
 
 class Decision(Body):
-    approved: bool
+    approved: bool = Field(strict=True)
+    subagent_plan: dict | None = None
 
 
 class Answer(Body):
@@ -106,6 +151,7 @@ class Reconciliation(Body):
     content: str
     evidence: str = Field(min_length=1)
     is_error: bool = False
+    supervision: SupervisedExecution | None = None
 
 
 class AutomationJob(Body):
@@ -163,6 +209,7 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
     app.include_router(create_management_router(coordinator))
     app.include_router(create_runtime_router(coordinator))
     app.include_router(create_tasks_router(coordinator))
+    app.include_router(create_subagents_router(coordinator))
     app.include_router(create_github_router(coordinator))
     app.include_router(create_feishu_router(coordinator))
     app.include_router(create_feishu_tasks_router(coordinator))
@@ -307,8 +354,13 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
     @app.get("/sessions")
     async def sessions(include_side_chats: bool = False, state: str = "active",
                        limit: int = Query(default=100, ge=1, le=100), offset: int = Query(default=0, ge=0)):
-        return {"sessions": coordinator.store.list_sessions(include_side_chats=include_side_chats, state=state,
-                                                           limit=limit, offset=offset)}
+        items = coordinator.store.list_sessions(include_side_chats=include_side_chats, state=state,
+                                                limit=limit, offset=offset)
+        for item in items:
+            binding = coordinator.tasks.worker_binding(item["id"])
+            if binding and binding.get("subagent_mode"):
+                item["local_task"] = session_worker(binding)
+        return {"sessions": items}
 
     @app.post("/sessions/{session_id}/archive")
     async def archive_session(session_id: str):
@@ -331,12 +383,13 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
     @app.get("/sessions/{session_id}")
     async def get_session(session_id: str):
         binding = coordinator.tasks.worker_binding(session_id)
+        local_task = session_worker_detail(coordinator, session_id, binding)
         github_sources = coordinator.github.list_sources(source_session_id=session_id)
         return {**coordinator.store.get_session(session_id), "runs": coordinator.store.list_runs(session_id),
                 "messages": coordinator.store.history_records(session_id), "plan": coordinator.store.get_plan(session_id),
                 "requires_reconciliation": coordinator.store.has_unresolved(session_id, include_live_dispatches=False),
                 "selection": coordinator.session_selection(session_id),
-                "local_task": {key: binding[key] for key in ("ticket_id", "worker_id", "role")} if binding else None,
+                "local_task": local_task, "subagent_turns": supervised_turns(coordinator.store, session_id),
                 "github_sources": {"count": len(github_sources), "enabled": sum(bool(item["enabled"]) for item in github_sources)}}
 
     @app.patch("/sessions/{session_id}")
@@ -345,6 +398,13 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
 
     @app.post("/sessions/{session_id}/runs", status_code=202)
     async def submit(session_id: str, body: RunRequest):
+        if "subagent_options" in body.model_fields_set:
+            options = body.subagent_options
+            if (body.subagents == "off" or options is None or
+                    "followup" in options.model_fields_set and options.followup is None):
+                raise ValueError("Subagent options require an enabled supervision mode and valid options")
+        if "sandbox_mode" in body.model_fields_set and body.sandbox_mode is None:
+            raise ValueError("sandbox_mode must explicitly select read-only or workspace-write")
         return await coordinator.submit(session_id, **body.model_dump(exclude_unset=True))
 
     @app.post("/sessions/{session_id}/messages", status_code=202)
@@ -359,7 +419,18 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
         run = coordinator.store.get_run(run_id)
         usage = coordinator.store.usage(run_id)
         budget = coordinator.store.run_budget(run_id)
-        kind = (coordinator.store.run_request(run_id) or {}).get("kind")
+        payload = coordinator.store.run_request(run_id) or {}
+        kind = payload.get("kind")
+        if (mode := payload.get("subagents")) in ("auto", "review", "work"):
+            run["subagents"] = mode
+            # Display the captured ceiling even after settings change. An
+            # assigned reader remains more restricted than an execution role.
+            if sandbox := payload.get("snapshot", {}).get("sandbox"):
+                run["subagent_sandbox"] = cap_sandbox(sandbox, role="worker" if mode == "work" else "reader")
+            if options := visible_options(payload):
+                run["subagent_options"] = options
+                run["subagent_choices"] = visible_choices(payload)
+            run["subagent_ticket"] = _subagent_progress(coordinator, run, mode)
         return {**run, "kind": kind if kind in {"compaction", "tool_action"} else "task",
                 "requires_reconciliation": coordinator.store.has_unresolved(run["session_id"], include_live_dispatches=False),
                 "pending_requests": coordinator.store.pending_requests(run_id),
@@ -377,6 +448,10 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
 
     @app.post("/executions/{execution_id}/reconcile")
     async def reconcile(execution_id: str, body: Reconciliation):
+        if body.supervision is not None:
+            if not body.content.strip():
+                raise ValueError("A verified result is required")
+            check_supervised_execution(coordinator, body.supervision, execution_id)
         coordinator.store.reconcile_tool(execution_id, ToolResult(body.content, is_error=body.is_error), evidence=body.evidence)
         return {"execution_id": execution_id, "status": "reconciled"}
 
@@ -385,6 +460,10 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
         pending = coordinator.store.get_pending(request_id)
         if pending["kind"] != "approval":
             raise HTTPException(409, "Request is not an approval")
+        if "subagent_plan" in body.model_fields_set:
+            if body.subagent_plan is None or body.approved is not True:
+                raise ValueError("An edited plan must be explicitly approved")
+            return {"accepted": coordinator.approvals.approve_plan(request_id, body.subagent_plan)}
         return {"accepted": coordinator.approvals.resolve(request_id, body.approved)}
 
     @app.post("/questions/{request_id}/answer")

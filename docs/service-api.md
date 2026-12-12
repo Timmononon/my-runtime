@@ -6,7 +6,7 @@ The `desktop_workbench_v1` capability is advertised by `GET /health` and `GET /c
 
 The local launcher requests a one-time ticket with bearer authentication at `POST /ui/tickets`. The Electron main process redeems it at `POST /ui/auth` in its own session before loading the workbench. The renderer uses an HttpOnly session cookie and `X-Aster-UI: 1`. Mutating cookie requests require the exact local origin. `GET /ui/bootstrap` returns startup information and `POST /ui/logout` ends the session.
 
-This page documents Feishu CLI diagnostics and group task sources.
+This page covers command isolation, supervised subagents, and Feishu diagnostics and group task sources.
 
 ## Authentication
 
@@ -16,6 +16,67 @@ binds to loopback and validates Host and any supplied Origin. Cookie clients
 must send `X-Aster-UI: 1`; POST and PATCH requests also require the exact same Origin.
 Bearer clients need no browser Origin header, but any supplied Origin must be
 allowed. The diagnostic endpoint is an authenticated local-operator action.
+
+## Windows 命令沙箱
+
+`GET /capabilities` 提供 `command_sandbox_v1` 时，`POST /sessions/{id}/runs` 可传
+`sandbox_mode`，取值为 `read-only` 或 `workspace-write`。显式选择会关闭本轮命令联网，
+只能收紧现有权限。省略该字段时沿用当前有效配置。
+
+`GET /management` 返回全局 `sandbox`、`sandbox_status` 和 `revision`。修改全局模式使用
+`PATCH /management`，传入 `expected_revision` 和 `sandbox`。切换到完全访问还需传
+顶层布尔值 `confirm_full_access: true`。详见[命令沙箱](windows-sandbox.md)。
+
+## 本轮子智能体
+
+`GET /capabilities` 返回 `subagents_v1` 时，普通交互对话的 `POST /sessions/{id}/runs`
+可传 `subagents`。省略或 `"off"` 沿用普通对话，`"review"` 仅分配本地只读任务，
+`"work"` 可按原权限分配执行任务。支持 `subagent_workflows_v2` 的服务还接受
+`"auto"`，由主智能体依照原权限直接完成或委派只读任务。选项只作用于此次请求。无人值守、侧边聊天和
+Worker 会话不能启用，运行中向 `/messages` 补充内容也不能切换模式。
+
+仅在启用且支持 `subagent_workflows_v2` 时传 `subagent_options`。各字段均可省略。
+
+| 字段 | 约束 |
+|---|---|
+| `edit_plan` | 布尔值。开启后要求分工审批，允许修改完整方案 |
+| `verify` | 布尔值。主分工 1 至 4 项，另加 1 名后置只读复核员，占用工单人数和本轮预算 |
+| `profiles` | 最多 16 个当前可用角色 ID。提交时固定指令和同提供商内的模型选择 |
+| `share_attachments` | 最多 20 个 ID，必须是本轮 `attachments` 的子集。任务实际接收的 ID 还须列入分工 |
+| `followup` | `{run_id,worker_id}` 指向同一会话内已结束且无未决影响的一项。只允许 `review` 或 `work` 开启一项新工作 |
+
+`GET /runs/{id}` 返回本轮模式、可见选项和 `subagent_ticket`，未建单时工单为 `null`。
+启用分工的运行在有快照时提供 `subagent_sandbox`，说明子任务的沙箱上限。
+子任务详情的 `workers[].sandbox` 来自实际执行快照，包含模式和命令联网状态。
+只读上限不允许声明必需写入。对编辑后的方案，校验失败时可以在原审批仍有效期间更正。
+从 `subagent_ticket.workers[].pending_requests` 获取子任务待办，沿用批准和回答接口。
+可编辑审批在 `POST /approvals/{id}/decision` 上提交 `{approved:true,subagent_plan:{title,goal,workers}}`。
+每项要求 `title`、`goal`，可选 `role`（默认 `reader`）、`profile`、`weight`（1 至 100 的整数）、
+`attachments`、`required_reads`、`required_writes`。两组文件分别最多 24 条，路径相对原工作区。
+执行角色才可声明写入。不同子任务不得声明同一输出。分工审批不替代后续操作的批准。
+
+| 接口 | 用途 |
+|---|---|
+| `GET /subagents/profiles` | 读取全局角色及独立的 `revision` |
+| `PATCH /subagents/profiles` | 传 `{expected_revision,profiles}` 替换全部自定义角色，最多 64 个。每项包含 `id,name,description,instructions,role`，可选 `model,reasoning_effort`。内置项不参与提交 |
+| `GET /runs/{id}/subagents` | 读取工单、各项状态、回执摘要、缺口、成果、耗时和控制权限。支持 `subagent_details_v1` 的服务提供此接口 |
+| `POST /runs/{id}/subagents/{worker_id}/steer` | 提交 `{text,request_id,expected_revision}`，向仍在执行的该项补充指令。相同 ID 与相同内容去重 |
+| `POST /runs/{id}/subagents/{worker_id}/cancel` | 提交 `{expected_revision}`，仅停止该项 |
+
+单项操作使用详情最新的 `revision`。它随人工控制变化，自动进度仍发出 `task.updated` 事件。
+冲突时重新核对当前目标和权限。人工核验未知操作时，在 `POST /executions/{id}/reconcile`
+的实际结果和证据之外，传 `supervision:{parent_run_id,worker_id,run_id}` 核对主轮次、子项及子运行。
+
+`GET /runs/{id}/performance` 的 `subagent_summary` 单列整组请求、输入输出 token 和估算费用，
+`subagent_workers` 给出逐项用量和耗时，`subagent_wall_seconds` 给出整组历时。
+原用量字段仍只统计父运行。调用示例、权限和恢复条件见[子智能体](subagents.md)。
+
+## 人工核验
+
+运行返回 `requires_reconciliation: true` 时，先核实文件、外部服务或操作日志中的实际变化。
+确认后调用 `POST /executions/{id}/reconcile`，填写实际结果 `content`、核验依据 `evidence`，
+操作失败或未发生时附加 `is_error: true`。工作台从分工详情登记时还须提供对应的 `supervision`。
+登记只补记证据，不重放原操作，不能把未完成的工作改成已完成。
 
 ## Feishu CLI diagnostics (0.1.13)
 

@@ -20,6 +20,7 @@ from aster.maintenance import backup_bundle, prune_orphan_artifacts, restore_bun
 from aster.platform.filesystem import digest
 from aster.platform.processes import ProcessSupervisor
 from aster.providers.deepseek import encode_messages
+from aster.sandbox import SandboxPolicy
 from aster.service.attachments import AttachmentService
 from aster.service.previews import PreviewManager
 from aster.state import Store
@@ -139,7 +140,9 @@ async def test_real_windows_pdf_pages_and_image_wire(tmp_path):
     first.save(source, "PDF", save_all=True, append_images=[second])
     image_path = tmp_path / "图像.png"
     image_path.write_bytes(png_bytes())
-    context = ToolContext("session", "run", tmp_path, tmp_path / "artifacts", asyncio.Event())
+    policy = SandboxPolicy("danger-full-access", True, tmp_path / "state", (tmp_path,))
+    context = ToolContext("session", "run", tmp_path, tmp_path / "artifacts", asyncio.Event(),
+                          services={"sandbox": policy})
     supervisor = ProcessSupervisor()
     try:
         result = await ImageTool(supervisor, pdf=True).execute({"path": str(source), "pages": "1-2", "max_pages": 2}, context)

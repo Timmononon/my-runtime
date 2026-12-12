@@ -3,6 +3,7 @@ import { post, request, readableError } from "./api";
 import BrowserControl from "./BrowserControl";
 import { Spinner } from "./ui";
 import type {
+  CommandSandbox,
   ManagedAgent,
   ManagedHook,
   ManagedMCP,
@@ -13,6 +14,7 @@ import type {
 import SelectionFields from "./SelectionFields";
 import AutoMemorySettings, { defaultAutoMemory } from "./AutoMemorySettings";
 import EmbeddingSettings from "./EmbeddingSettings";
+import SandboxSettings from "./SandboxSettings";
 
 const lines = (value: string) =>
   value
@@ -165,6 +167,8 @@ export default function RuntimeSettings({
   const [servers, setServers] = useState<ManagedMCP[]>([]),
     [hooks, setHooks] = useState<ManagedHook[]>([]),
     [permissions, setPermissions] = useState<Permissions>(emptyPermissions()),
+    [sandbox, setSandbox] = useState<CommandSandbox>(),
+    [confirmed, setConfirmed] = useState(false),
     [embedding, setEmbedding] = useState<Record<string, unknown>>({}),
     [autoMemory, setAutoMemory] = useState<Record<string, unknown>>({
       ...defaultAutoMemory,
@@ -179,6 +183,8 @@ export default function RuntimeSettings({
     setServers(value.mcp_servers);
     setHooks(value.hooks);
     setPermissions(value.permissions);
+    setSandbox(value.sandbox);
+    setConfirmed(false);
     setEmbedding(value.extensions.embedding);
     setAutoMemory(value.extensions.auto_memory || { ...defaultAutoMemory });
     setSearch(value.extensions.web_search);
@@ -252,9 +258,20 @@ export default function RuntimeSettings({
       clearInterval(timer);
     };
   }, [pendingHealth, section]);
+  const needsConfirmation =
+    section === "permissions" &&
+    sandbox?.mode === "danger-full-access" &&
+    data?.sandbox?.mode !== "danger-full-access";
+  const sandboxChanged =
+    section === "permissions" &&
+    sandbox &&
+    data?.sandbox &&
+    (sandbox.mode !== data.sandbox.mode ||
+      sandbox.network_access !== data.sandbox.network_access ||
+      data.sandbox_status?.reason?.startsWith("Invalid command sandbox"));
   const save = () =>
     action(async () => {
-      if (!data) return;
+      if (!data || (needsConfirmation && !confirmed)) return;
       const body =
         section === "mcp"
           ? {
@@ -265,13 +282,20 @@ export default function RuntimeSettings({
           : section === "hooks"
             ? { hooks }
             : section === "permissions"
-              ? { permissions }
+              ? {
+                  permissions,
+                  ...(sandboxChanged ? { sandbox } : {}),
+                  ...(needsConfirmation && confirmed
+                    ? { confirm_full_access: true }
+                    : {}),
+                }
               : {
                   embedding,
                   auto_memory: autoMemory,
                   web_search: search,
                   browser,
                 };
+      setConfirmed(false);
       accept(
         await request<RuntimeManagement>("/management", {
           method: "PATCH",
@@ -279,7 +303,9 @@ export default function RuntimeSettings({
         }),
       );
       setNotice(
-        "配置已保存。新任务使用新配置；已入队或运行的任务保留其快照。MCP 与凭证撤销会阻止后续工具派发。",
+        section === "permissions"
+          ? "工具权限已保存。新任务使用新配置，收紧权限也会阻止旧任务继续使用已撤销的授权。"
+          : "配置已保存。新任务使用新配置。已入队或运行的任务保留其快照，MCP 与凭证撤销会阻止后续工具派发。",
       );
     });
   if (!data)
@@ -335,7 +361,7 @@ export default function RuntimeSettings({
       <div className="settings-section-heading">
         <h3>{title}</h3>
         <p>
-          配置保存在用户目录。新提交的任务使用新配置，已入队和运行的任务保留快照；后台任务遵守同样的权限。
+          配置保存在用户目录。新任务使用新配置，已入队和运行的任务保留原有快照。
         </p>
         <button
           className="text-button"
@@ -680,7 +706,26 @@ export default function RuntimeSettings({
             </>
           )}
           {section === "permissions" && (
-            <PermissionFields value={permissions} onChange={setPermissions} />
+            <>
+              {sandbox && data.sandbox ? (
+                <SandboxSettings
+                  saved={data.sandbox}
+                  draft={sandbox}
+                  status={data.sandbox_status}
+                  confirmed={confirmed}
+                  busy={busy}
+                  onConfirm={setConfirmed}
+                  onChange={(value) => {
+                    setNotice("");
+                    setConfirmed(false);
+                    setSandbox(value);
+                  }}
+                />
+              ) : (
+                <p className="fine-print">当前运行时未提供命令沙箱设置。</p>
+              )}
+              <PermissionFields value={permissions} onChange={setPermissions} />
+            </>
           )}
           {section === "extensions" && (
             <>
@@ -1073,11 +1118,14 @@ export default function RuntimeSettings({
               />
             </>
           )}
-          <div className="modal-actions">
+          <div className={sandboxChanged ? "modal-actions sandbox-actions" : "modal-actions"}>
+            {sandboxChanged && <span>沙箱修改未保存</span>}
             <button
               className="button primary"
               disabled={
-                busy || (section === "extensions" && searchSelectionInvalid)
+                busy ||
+                (needsConfirmation && !confirmed) ||
+                (section === "extensions" && searchSelectionInvalid)
               }
               onClick={() => void save()}
             >

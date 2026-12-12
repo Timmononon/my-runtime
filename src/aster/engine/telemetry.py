@@ -10,6 +10,8 @@ from pathlib import Path
 import yaml
 
 from aster.providers.pricing import PricingCatalog
+from aster.state import StateError
+from aster.state.store import TERMINAL
 
 PHASES = {"queued", "setup", "awaiting_model", "retrying_model", "executing_tools", "awaiting_approval",
           "awaiting_input", "compacting", "done"}
@@ -42,7 +44,8 @@ def _projection(payload):
         if key in payload and (value := _identifier(payload[key])) is not None:
             output[key] = value
     enums = {"phase": PHASES | {"proactive", "preflight", "reactive", "manual", "force_stop", "observations"},
-             "purpose": {"main", "compaction", "compaction_learning", "web_search", "memory_auto_gate", "memory_auto_extract"},
+             "purpose": {"main", "compaction", "compaction_learning", "web_search", "memory_auto_gate", "memory_auto_extract",
+                         "subagent_delegation", "subagent_synthesis"},
              "risk": {"read", "write", "delete", "execute", "external"},
              "outcome": {"completed", "failed", "interrupted", "cancelled", "unknown", "known", "not_executed"},
              "category": {"authentication", "rate_limit", "unavailable", "server", "transport", "timeout",
@@ -96,6 +99,94 @@ def cost_estimate(store, run, data_dir):
     return {"status": "unknown" if unknown or not usage else "estimated", "amount": None if unknown or not usage else format(known, "f"),
             "known_subtotal": format(known, "f"), "unknown_requests": unknown, "currency": pricing.currency,
             "pricing_version": pricing.version, "requests": len(usage)}
+
+
+def _subagent_summary(store, run, data_dir, parent_cost):
+    """Keep ordinary metrics per run. A total requires a verified receipt for every participant."""
+    tasks = getattr(store, "_task_service", None)
+    if tasks is None:
+        return None
+    try:
+        group = tasks.subagent_usage_runs(run["id"])
+    except (KeyError, StateError, TypeError, ValueError):
+        return None
+    if not group:
+        return None
+    count, children = group
+    summary = {"workers": count, "model_requests": None, "input_tokens": None, "output_tokens": None,
+               "cost_estimate": {"status": "unknown", "amount": None, "currency": None}}
+    if not children:
+        return summary
+    rows, prices = [], []
+    for rid in (run["id"], *children):
+        budget, usage = store.run_budget(rid), store.usage(rid)
+        if not budget or not usage or len(usage) != budget.get("model_requests"):
+            return summary
+        rows.extend(usage)
+        if data_dir is not None:
+            try:
+                prices.append(parent_cost if rid == run["id"] else cost_estimate(store, store.get_run(rid), data_dir))
+            except KeyError:
+                return summary
+    summary["model_requests"] = len(rows)
+    for key in ("input_tokens", "output_tokens"):
+        values = [_token_count(row.get(key)) for row in rows]
+        if None not in values:
+            summary[key] = sum(values)
+    if (prices and all(p["status"] == "estimated" and p["currency"] and p["amount"] is not None for p in prices)
+            and len({(p["currency"], p["pricing_version"]) for p in prices}) == 1):
+        total = sum((Decimal(p["amount"]) for p in prices), Decimal(0))
+        summary["cost_estimate"] = {"status": "estimated", "amount": format(total, "f"),
+                                    "currency": prices[0]["currency"]}
+    return summary
+
+
+def wall_seconds(run, now=None):
+    end = run["updated_at"] if run["status"] in TERMINAL else (time.time() if now is None else now)
+    return round(max(0, end - run["created_at"]), 4)
+
+
+def participant_stats(store, rid, data_dir, now=None):
+    """Count wall time once. Human intervals can overlap when several requests are pending."""
+    output = {"model_requests": None, "tool_calls": None, "input_tokens": None, "output_tokens": None,
+              "waiting_seconds": None, "execution_seconds": None, "elapsed_seconds": None, "queued_seconds": None,
+              "cost_estimate": {"status": "unknown", "currency": None, "amount": None}}
+    if not rid:
+        return output
+    run = store.get_run(rid)
+    now = time.time() if now is None else now
+    output["elapsed_seconds"] = wall_seconds(run, now)
+    end = run["updated_at"] if run["status"] in TERMINAL else now
+    budget = store.run_budget(rid)
+    if not budget:
+        if run["status"] == "queued":
+            output["queued_seconds"] = output["elapsed_seconds"]
+        return output
+    start = budget["started_at"]
+    with store._lock:
+        waits = store.connection.execute(
+            "SELECT created_at,updated_at,state FROM pending_requests "
+            "WHERE run_id=? AND kind IN ('approval','question') ORDER BY created_at", (rid,)).fetchall()
+    cursor, waiting = start, 0
+    for row in waits:
+        stop = end if row["state"] == "pending" else min(end, row["updated_at"])
+        waiting += max(0, stop - max(cursor, row["created_at"]))
+        cursor = max(cursor, stop)
+    output.update(waiting_seconds=round(waiting, 4), execution_seconds=round(max(0, end - start - waiting), 4),
+                  queued_seconds=round(max(0, start - run["created_at"]), 4),
+                  tool_calls=_token_count(budget.get("tool_calls")))
+    usage = store.usage(rid)
+    if not usage or len(usage) != budget.get("model_requests"):
+        return output
+    output["model_requests"] = len(usage)
+    for key in ("input_tokens", "output_tokens"):
+        values = [_token_count(item.get(key)) for item in usage]
+        if None not in values:
+            output[key] = sum(values)
+    if data_dir is not None:
+        price = cost_estimate(store, run, data_dir)
+        output["cost_estimate"] = {k: price[k] for k in ("status", "currency", "amount")}
+    return output
 
 
 def performance(store, run_id, *, data_dir=None):
@@ -164,4 +255,8 @@ def performance(store, run_id, *, data_dir=None):
                                 "hit_ratio": hit / (hit + miss) if hit is not None and hit + miss > 0 else None}}
     if data_dir is not None:
         result["cost_estimate"] = cost_estimate(store, run, data_dir)
+    if summary := _subagent_summary(store, run, data_dir, result.get("cost_estimate")):
+        result["subagent_summary"] = summary
+        result["subagent_wall_seconds"] = wall_seconds(run)
+        result["subagent_workers"] = store._task_service.subagent_metrics(run_id, data_dir)
     return result

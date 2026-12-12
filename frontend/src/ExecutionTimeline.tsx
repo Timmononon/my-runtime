@@ -1,12 +1,41 @@
 import type { Performance } from "./types";
 const known = (value: number | null | undefined) =>
   value == null ? "未知" : value.toLocaleString();
-export default function ExecutionTimeline({ value }: { value: Performance }) {
+export default function ExecutionTimeline({
+  value,
+  supervised = false,
+}: {
+  value: Performance;
+  supervised?: boolean;
+}) {
   const cache = value.cache_summary,
+    group = value.subagent_summary,
     cost = value.cost_estimate;
   return (
     <section className="execution-timeline" aria-label="执行时间线与性能">
-      <h3>缓存与成本</h3>
+      {group && (
+        <>
+          <h3>整组用量</h3>
+          <p className="fine-print">含主智能体与 {group.workers} 个子智能体。</p>
+          <dl className="metric-list">
+            <dt>模型请求</dt>
+            <dd>{known(group.model_requests)}</dd>
+            <dt>输入 token</dt>
+            <dd>{known(group.input_tokens)}</dd>
+            <dt>输出 token</dt>
+            <dd>{known(group.output_tokens)}</dd>
+            <dt>整组估算费用</dt>
+            <dd>
+              {group.cost_estimate.status === "estimated" &&
+              group.cost_estimate.amount != null &&
+              group.cost_estimate.currency
+                ? `${group.cost_estimate.amount} ${group.cost_estimate.currency}`
+                : "未知"}
+            </dd>
+          </dl>
+        </>
+      )}
+      <h3>{supervised || group ? "主智能体缓存与成本" : "缓存与成本"}</h3>
       <dl className="metric-list">
         <dt>缓存命中 token</dt>
         <dd>{known(cache?.cache_hit_tokens)}</dd>

@@ -13,6 +13,7 @@ from aster.customization.management import ManagementService
 from aster.domain import ToolContext
 from aster.engine.fake import FakeModel
 from aster.platform.processes import ProcessResult, ProcessSupervisor
+from aster.sandbox import SandboxPolicy
 from aster.service import RunCoordinator
 from aster.tools.basics import BasicTool, NotifyTool, ProcessInspectTool, calculate
 from aster.tools.process import ProcessTool
@@ -50,7 +51,8 @@ async def test_time_system_metadata_and_adjustable_arithmetic_budget(tmp_path, m
 
 async def test_managed_process_inspection_identity_kill_and_owner_cleanup(tmp_path):
     supervisor = ProcessSupervisor()
-    ctx = context(tmp_path)
+    # This ownership test needs a real listening socket on the host.
+    ctx = context(tmp_path, {"sandbox": SandboxPolicy("danger-full-access", True, tmp_path, (tmp_path,))})
     execute = ProcessTool(supervisor)
     try:
         work = asyncio.create_task(execute.execute({"executable": sys.executable,

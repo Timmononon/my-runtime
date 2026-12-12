@@ -1,0 +1,203 @@
+[
+  {
+    "id": "D01",
+    "category": "independent",
+    "files": false,
+    "sources": {
+      "A": "北区（当日质检）批次 n1 合格 23，待复检 11。n2 合格 15，待复检 2。n3 合格 19，待复检 5。复检结果次日登记。",
+      "B": "南区（当日质检）批次 s1 合格 14，不合格 3。s2 待复检 10，合格 25。s3 初报合格 27，经同日勘误，最终合格 24。"
+    },
+    "question": "只统计当天最终已经合格的件数，排除待复检。分别给出 A 的 north、B 的 south、两区合计 total，及差值绝对值 gap，均为整数。",
+    "expected": {
+      "north": 57,
+      "south": 63,
+      "total": 120,
+      "gap": 6
+    }
+  },
+  {
+    "id": "D02",
+    "category": "independent",
+    "files": false,
+    "sources": {
+      "A": "A 台校准读数，单位 ms。101、200、105、999（传感器故障，剔除）、100、110、120。",
+      "B": "B 台校准读数，单位 ms。95、115、95、120、240（有效峰值，须保留）、80、112。重复数字来自不同次测量。"
+    },
+    "question": "分别求两台的有效读数中位数 a_med、b_med（偶数个取中间两项均值），再求各自严格大于 115 ms 的次数 a_over、b_over。以数值返回。",
+    "expected": {
+      "a_med": 107.5,
+      "b_med": 112,
+      "a_over": 2,
+      "b_over": 2
+    }
+  },
+  {
+    "id": "D03",
+    "category": "independent",
+    "files": false,
+    "sources": {
+      "A": "检索 A 的唯一编号候选项（原顺序）P2、P1、P3、P1、P5、P7、P2、P9。P3 因无原文排除。其余有效。",
+      "B": "检索 B 的原始结果 P5、P8、P3、P9、P5、P6、P4、P7。P3 和 P8 都撤回，余下有效。"
+    },
+    "question": "各自排除无效项并按编号去重。给出有效数 a_count、b_count、两边共同有效编号的个数 overlap、合并后唯一有效编号数 total、仅在 B 有效的编号（按升序用英文逗号连接，无空格）b_only。",
+    "expected": {
+      "a_count": 5,
+      "b_count": 5,
+      "overlap": 3,
+      "total": 7,
+      "b_only": "P4,P6"
+    }
+  },
+  {
+    "id": "D04",
+    "category": "independent",
+    "files": true,
+    "sources": {
+      "A": "作业组 A，运行记录（秒）\nJ1 5 PASS\nJ2 9 FAIL\nJ2 6 PASS\nJ3 10 PASS\nJ4 13 SKIP\nJ5 8 PASS\nJ5 7 FAIL",
+      "B": "作业组 B，运行记录（秒）\nK1 11 PASS\nK2 7 FAIL\nK3 5 PASS\nK2 6 FAIL\nK4 8 PASS\nK1 12 PASS\nK5 2 SKIP"
+    },
+    "question": "同一作业编号只看各表最后一次记录。给出最终 PASS 的作业数 a_pass、b_pass，以及仅这些 PASS 对应的最后一次运行时长之和 a_sec、b_sec（单位秒）。再给出两个表合计最终状态为 FAIL 的作业数 fails，忽略 SKIP。",
+    "expected": {
+      "a_pass": 3,
+      "b_pass": 3,
+      "a_sec": 21,
+      "b_sec": 25,
+      "fails": 2
+    }
+  },
+  {
+    "id": "C01",
+    "category": "conflict",
+    "files": false,
+    "sources": {
+      "A": "实验室 A 发布值。Z1 电池，亮度 50%，续航 11 小时。旧款 Z0 为 7 小时。",
+      "B": "实验室 B 公布结果。Z1 电池在 50% 亮度下持续 14 小时。对照组持续 11 小时。"
+    },
+    "question": "比较相同型号 Z1 和同亮度条件下的续航。用小时列出 a_hours、b_hours。status 只取 conflict 或 agree。报告没有优先级或其他定夺依据，若有冲突，唯一确定值 settled 应为 null。",
+    "expected": {
+      "a_hours": 11,
+      "b_hours": 14,
+      "status": "conflict",
+      "settled": null
+    }
+  },
+  {
+    "id": "C02",
+    "category": "conflict",
+    "files": false,
+    "sources": {
+      "A": "第 2 批测试，样本量 30，e42 的平均误差为 0.18。标准差尚未计算。第 1 批误差标准差为 0.04。",
+      "B": "第 2 批 e42 测试记录。有效样本 30，误差均值 0.18，误差的标准误 0.03（数值四舍五入）。"
+    },
+    "question": "仅抄录材料明确直接报告的第 2 批误差统计，不从其他指标换算。给出两份各自报告的标准差 a_sd、b_sd，缺失为 null。给出 B 的标准误 b_se、共同均值 mean。标准差能否直接互证 status 只取 missing、agree 或 conflict。",
+    "expected": {
+      "a_sd": null,
+      "b_sd": null,
+      "b_se": 0.03,
+      "mean": 0.18,
+      "status": "missing"
+    }
+  },
+  {
+    "id": "C03",
+    "category": "conflict",
+    "files": false,
+    "sources": {
+      "A": "同一件成品 X 的报告。长度 1.25 米，质量 840 克。附录提到图纸标称长度 1.23 米。",
+      "B": "成品 X 的复测。长度 1250 毫米，质量 0.86 千克。外包装质量 0.02 千克，不计入成品复测值。"
+    },
+    "question": "统一单位，区分实测和标称。输出长度 a_mm、b_mm 和质量 a_g、b_g。length 和 mass 各用 agree 或 conflict 表示两份实测结果是否一致，不引入容差。",
+    "expected": {
+      "a_mm": 1250,
+      "b_mm": 1250,
+      "a_g": 840,
+      "b_g": 860,
+      "length": "agree",
+      "mass": "conflict"
+    }
+  },
+  {
+    "id": "C04",
+    "category": "conflict",
+    "files": true,
+    "sources": {
+      "A": "F07 最终表\n采样率 50 Hz\n有效时长 12 分钟\n有效通道 30\n异常通道标签 未提供\n注：F06 的异常通道标签为 M3。",
+      "B": "F07 复测表\n有效时长 720 秒\n采样率 50 Hz\n有效通道 31\n异常通道标签 M1\n注：F06 的有效通道 30。"
+    },
+    "question": "针对 F07 将每个字段的状态分为 agree（一致）、conflict（矛盾）或 missing（至少一方未提供），换算时长后比较。输出 rate、duration、channels、tag 四个状态，再列两方有效通道数 a_channels、b_channels。",
+    "expected": {
+      "rate": "agree",
+      "duration": "agree",
+      "channels": "conflict",
+      "tag": "missing",
+      "a_channels": 30,
+      "b_channels": 31
+    }
+  },
+  {
+    "id": "S01",
+    "category": "sequential",
+    "files": false,
+    "sources": {
+      "A": "事件 A（24 小时制）\n09:00 加 5\n09:20 改为 14\n09:30 减 2\n10:00 乘 2",
+      "B": "事件 B（同日）\n09:10 乘 3\n09:25 加 6\n09:55 减 5\n10:05 加 7"
+    },
+    "question": "初始值为 2。按时间合并两份事件表，逐步处理。「改为」表示覆盖。输出 09:10、09:25、09:55 各步操作刚执行完的数值 t0910、t0925、t0955 和全部事件完成后的数值 final。",
+    "expected": {
+      "t0910": 21,
+      "t0925": 20,
+      "t0955": 13,
+      "final": 33
+    }
+  },
+  {
+    "id": "S02",
+    "category": "sequential",
+    "files": false,
+    "sources": {
+      "A": "修订 A\nv1 已批准：窗长 60，步长 10，开关 off。\nv3 草案：窗长 100，步长 20。\nv5 已批准：步长改为当前窗长除以 4。",
+      "B": "修订 B\nv2 已批准：窗长 80，开关 on。\nv4 已批准：窗长减去当前步长的两倍。\nv6 草案：开关 off。"
+    },
+    "question": "按版本号升序，只有已批准的修改会生效，未提及的字段不变。给出 v4 生效后的窗长 window、步长 stride_v4、最终步长 stride、最终开关 flag（on 或 off），最后生效版本号 version 用整数。",
+    "expected": {
+      "window": 60,
+      "stride_v4": 10,
+      "stride": 15,
+      "flag": "on",
+      "version": 5
+    }
+  },
+  {
+    "id": "S03",
+    "category": "sequential",
+    "files": false,
+    "sources": {
+      "A": "依赖表 A\n工序 A 用 5 分钟，无前置条件。\n工序 C 用 6 分钟，需要 A 和 B 都完成。\n工序 E 用 4 分钟，需要 C 和 D 都完成。",
+      "B": "依赖表 B\n工序 B 用 8 分钟，无前置条件。\n工序 D 用 11 分钟，需要 A 完成。\n工序 F 用 2 分钟，需要 E 和 B 都完成。"
+    },
+    "question": "从第 0 分钟开始，资源不限，各工序在所有前置条件满足后立即进行。输出 C 和 D 各自最早结束的分钟 c_end、d_end，E 最早开始的分钟 e_start、F 最早结束的分钟 f_end。用英文逗号连接一条决定总时长的最长依赖路径 path（只含工序字母，无空格）。",
+    "expected": {
+      "c_end": 14,
+      "d_end": 16,
+      "e_start": 16,
+      "f_end": 22,
+      "path": "A,D,E,F"
+    }
+  },
+  {
+    "id": "S04",
+    "category": "sequential",
+    "files": true,
+    "sources": {
+      "A": "登记表 A\n序号 01，加入 K1、K2、K3。\n序号 03，移除 K1，加入 K4。\n序号 05，移除当前编号最大的成员。",
+      "B": "登记表 B\n序号 02，移除 K2，加入 K5。\n序号 04，重新加入 K2，移除 K3。\n序号 06，若 K5 存在则加入 K6，否则加入 K1。"
+    },
+    "question": "初始成员为空。合并两份表按序号从小到大执行，输出序号 02、04、05、06 执行完的成员集合 s2、s4、s5、s6。每个集合按编号递增，用英文逗号连接为一个字符串，不含空格。",
+    "expected": {
+      "s2": "K1,K3,K5",
+      "s4": "K2,K4,K5",
+      "s5": "K2,K4",
+      "s6": "K1,K2,K4"
+    }
+  }
+]

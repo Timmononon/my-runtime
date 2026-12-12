@@ -63,6 +63,9 @@ class ObservationManager:
                               and not message.metadata.get("local_compaction")}
 
     def path(self, raw):
+        if self.context.services.get("sandbox") is not None:
+            from aster.tools.files import read_path
+            return read_path(raw, self.context)
         resolver = self.context.services.get("artifact_read_resolver")
         if resolver:
             try:
@@ -78,9 +81,26 @@ class ObservationManager:
                 return attachments.resolve_path(self.context.session_id, raw)
             raise
 
+    def _may_refresh(self):
+        """An old observation grants no permission to read current disk contents."""
+        services = self.context.services
+        if self.context.cancel.is_set() or not services.get("file_observation_enabled", True):
+            return False
+        try:
+            scope = services.get("skill_scope")
+            if scope is not None and not scope.check_tool("file_read"):
+                return False
+            if (guard := services.get("task_guard")) and not guard():
+                return False
+            if guard := services.get("sandbox_guard"):
+                guard("file_read")
+        except Exception:  # noqa: BLE001 - an unavailable grant skips refresh without exposing diagnostics
+            return False
+        return True
+
     async def cached(self, call):
         if (call.name != "file_read" or not self.visible_reads
-                or "start_column" in call.arguments or "max_chars" in call.arguments):
+                or "start_column" in call.arguments or "max_chars" in call.arguments or not self._may_refresh()):
             return None
         try:
             path = self.path(call.arguments["path"])
@@ -97,7 +117,7 @@ class ObservationManager:
             if json.loads(row["content"]).get("encoding", "utf-8") != call.arguments.get("encoding", "utf-8"):
                 return None
             digest = await asyncio.to_thread(lambda: hashlib.sha256(path.read_bytes()).hexdigest())
-            if digest != row["sha256"]:
+            if digest != row["sha256"] or not self._may_refresh() or self.path(call.arguments["path"]) != path:
                 return None
             return ToolResult("File and requested range are unchanged; the original full read remains in the current context.",
                               data={"path": str(path), "sha256": digest, "start_line": start, "max_lines": count,
@@ -148,6 +168,7 @@ class ObservationManager:
             rows = self.store.connection.execute("SELECT * FROM file_observations WHERE session_id=? ORDER BY observed_at DESC",
                                                  (self.context.session_id,)).fetchall()
         sections, refs, seen, used_bytes = [], [], set(), 0
+        checked = False
         for row in rows:
             key = str(Path(row["path"])).casefold()
             if key in visible or key in seen:
@@ -155,6 +176,12 @@ class ObservationManager:
             seen.add(key)
             if len(refs) >= self.restore_files or self.context.cancel.is_set():
                 break
+            # Check once per candidate batch and after each actual await. A
+            # long list of missing or already visible files needs no extra probes.
+            if not checked:
+                if not self._may_refresh():
+                    return []
+                checked = True
             try:
                 path = self.path(row["path"])
                 if path.name.casefold() in {"memory.md", "agent.md"} or path.suffix.casefold() in {
@@ -163,7 +190,13 @@ class ObservationManager:
                     continue
                 if path.stat().st_size > 5_000_000:
                     continue
+                checked = False
                 data = await asyncio.to_thread(path.read_bytes)
+                if not self._may_refresh():
+                    return []
+                checked = True
+                if self.path(row["path"]) != path:
+                    continue
                 digest = hashlib.sha256(data).hexdigest()
                 encoding = json.loads(row["content"]).get("encoding", "utf-8")
                 lines = data.decode(encoding).splitlines()
@@ -191,7 +224,7 @@ class ObservationManager:
                              "start_line": start, "max_lines": count})
             except (OSError, ValueError, UnicodeError, LookupError, PermissionError):
                 continue
-        if not sections:
+        if not sections or self.context.cancel.is_set() or not checked and not self._may_refresh():
             return []
         return [Message("user", "\n\n".join(sections), metadata={"file_restoration": refs, "source": "runtime", "user_text": ""})]
 

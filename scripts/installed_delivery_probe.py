@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
 import sys
+import sysconfig
 import tempfile
 from contextlib import closing
 from pathlib import Path
@@ -23,7 +27,96 @@ from aster.service import RunCoordinator
 from aster.tools.factory import ToolFactory
 
 
+async def check_command_sandbox(target: Path, version: str) -> dict:
+    """Run in an isolated, disposable profile with no developer tools on PATH."""
+    from aster.sandbox import launch, native, policy
+
+    assert aster.__version__ == version
+    for module in (aster, native, launch, policy):
+        assert Path(module.__file__).resolve().is_relative_to(target)
+    assert native._DLL_PATH.resolve(strict=True).is_relative_to(target)
+    assert not shutil.which("python") and not shutil.which("node")
+    assert os.environ["ASTER_DELIVERY_SENTINEL"] == "synthetic-probe"
+    profile = Path.cwd().resolve()
+    home = profile / "state"
+    assert resolve_data_dir(None) == home
+    assert not home.exists()
+    if (os.name == "nt" and sysconfig.get_platform() == "win-amd64"
+            and sys.getwindowsversion().product_type == 1 and sys.getwindowsversion().build >= 26100):
+        # Verify dependencies on the supported Windows client family. Older
+        # systems still verify the same binary pins and must refuse execution.
+        assert native._sdk().mxc_version().decode("ascii") == native._VERSION
+    info = native.native_probe()
+    # Keep the optional WSL CLI out of the diagnostic's search path. Playwright uses
+    # the bundled driver and a temporary browser directory without downloading a browser.
+    doctor = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-B", "-X", "utf8", "-m", "aster", "--data-dir", str(home), "doctor", "--json"],
+        env={**os.environ, "PATH": str(profile / "empty-path")},
+        cwd=profile, stdin=subprocess.DEVNULL, capture_output=True, timeout=40, check=True,
+    )
+    diagnosis = json.loads(doctor.stdout)
+    assert not diagnosis["network_requests"] and not diagnosis["credentials_read"]
+    assert diagnosis["checks"]["sandbox"] == {**info, "mode": "workspace-write", "network_access": False}
+    outside = profile / "outside"
+    outside.mkdir()
+    (outside / "private").write_text("fixture", encoding="ascii")
+    project = profile / "project"
+    project.mkdir()
+    script = """
+import os, sys
+from pathlib import Path
+assert 'ASTER_DELIVERY_SENTINEL' not in os.environ and 'ASTER_DATA_DIR' not in os.environ
+assert 'PYTHONPATH' not in os.environ
+outside = Path(sys.argv[1])
+for check in (lambda: (outside/'private').read_text(), lambda: (outside/'write').write_text('unexpected')):
+    try:
+        check()
+    except PermissionError:
+        continue
+    raise AssertionError('expected an access denial')
+Path('proof.txt').write_text('verified', encoding='ascii')
+print('installed-sandbox-verified')
+"""
+    arguments = {"executable": sys.executable, "argv": ["-I", "-B", "-S", "-c", script, str(outside)]}
+    coordinator = RunCoordinator(home, browser_enabled=False)
+    try:
+        session = coordinator.create_session(project)["id"]
+        rejected = await coordinator.execute_session_tool(session, "process_exec", arguments, approved=False)
+        assert rejected.outcome == "not_executed" and rejected.error_category == "permission"
+        rejected_run, = coordinator.store.list_runs(session)
+        assert not coordinator.store.tool_executions(rejected_run["id"])
+        assert not (project / "proof.txt").exists()
+        # No path through the host's Popen is authorized to launch this command.
+        with patch("subprocess.Popen", side_effect=AssertionError("Unexpected host command")) as host:
+            result = await coordinator.execute_session_tool(session, "process_exec", arguments, approved=True)
+            host.assert_not_called()
+        run, = [item for item in coordinator.store.list_runs(session) if item["id"] != rejected_run["id"]]
+        request = coordinator.store.run_request(run["id"])
+        assert request["operator_approved"] is True and request["arguments"] == arguments
+        entry, = coordinator.store.tool_executions(run["id"])
+        assert entry["result"]["data"] == result.data
+        assert result.data["sandbox"] == {"mode": "workspace-write", "backend": "mxc", "network_access": False}
+        assert not (outside / "write").exists()
+        if info["available"]:
+            assert entry["state"] == "checkpointed" and run["status"] == "completed"
+            assert not result.is_error and result.outcome == "known" and result.data["exit_code"] == 0
+            assert result.data["pid"] and "installed-sandbox-verified" in result.content
+            assert (project / "proof.txt").read_text(encoding="ascii") == "verified"
+        else:
+            assert entry["state"] == "failed_no_effect" and run["status"] == "failed"
+            assert result.is_error and result.outcome == "not_executed" and result.error_category == "sandbox"
+            assert result.data["pid"] is None and not (project / "proof.txt").exists()
+    finally:
+        await coordinator.close()
+    return {"backend": "mxc", "version": info["version"], "available": info["available"],
+            "status": "verified" if info["available"] else "blocked_unavailable",
+            "approved_ledger": True, "doctor": True, "clean_path": True}
+
+
 def check():
+    from vendor_mxc import probe_install
+
     target, version = Path(sys.argv[1]).resolve(), sys.argv[2]
     assert Path(aster.__file__).resolve().is_relative_to(target)
     assert aster.__version__ == version
@@ -185,7 +278,9 @@ def check():
         with closing(sqlite3.connect(home / "runtime.db")) as db:
             assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             assert [tuple(row) for row in db.execute("SELECT * FROM messages WHERE id='msg_installed'")] == original
+        sandbox = probe_install(Path(sys.executable), target, version, Path(directory))
     print(json.dumps({"runtime_http_api_only": "passed", "installed_renderer_assets": len(assets),
+        "installed_command_sandbox": sandbox,
         "missing_provider_not_faked": True, "installed_management_memory_browser_routes": "passed",
         "installed_legacy_schema_upgrade": "passed", "raw_upgrade_history_preserved": True,
         "installed_project_instructions": "passed", "synthetic_file_credentials_write_only": "passed",
@@ -196,4 +291,7 @@ def check():
 
 
 if __name__ == "__main__":
-    check()
+    if sys.argv[3:] == ["--sandbox"]:
+        print(json.dumps(asyncio.run(check_command_sandbox(Path(sys.argv[1]).resolve(), sys.argv[2]))))
+    else:
+        check()

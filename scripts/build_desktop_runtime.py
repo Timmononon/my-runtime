@@ -25,6 +25,7 @@ from pathlib import Path
 
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name, parse_wheel_filename
+from vendor_mxc import probe_install
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON_VERSION = "3.12.16"
@@ -160,7 +161,7 @@ def install_wheels(runtime: Path, work: Path, wheel: Path, cache: Path) -> tuple
     return str(version), packages
 
 
-def verify_runtime(runtime: Path, work: Path) -> None:
+def verify_runtime(runtime: Path, work: Path, version: str) -> dict:
     packages = runtime / "Lib" / "site-packages"
     # On Windows, even a ._pth-isolated interpreter with 'import site' can
     # execute the user's %APPDATA%/Python/Python312/site-packages/*.pth files.
@@ -223,8 +224,10 @@ with sqlite3.connect(':memory:') as db:
                    check=True, stdout=subprocess.DEVNULL)
     subprocess.run([python, "-X", "utf8", "-m", "playwright", "--version"], cwd=profile, env=env,
                    check=True, stdout=subprocess.DEVNULL, timeout=30)
+    sandbox = probe_install(python, packages, version, work)
     if caches != {p: digest(p) for p in runtime.rglob("*.pyc")}:
         raise ValueError("The installed CLI wrote unexpected bytecode in the application directory")
+    return sandbox
 
 
 def build(wheel: Path, output: Path, cache: Path) -> dict:
@@ -244,8 +247,9 @@ def build(wheel: Path, output: Path, cache: Path) -> dict:
         work = Path(temporary).resolve(strict=True)
         runtime = extract_interpreter(archive, work)
         version, packages = install_wheels(runtime, work, wheel, cache)
-        verify_runtime(runtime, work)
+        sandbox = verify_runtime(runtime, work, version)
         manifest = {"schema_version": 1, "platform": "win-amd64", "python_version": PYTHON_VERSION,
+                    "command_sandbox": sandbox,
                     "python_archive_sha256": ARCHIVE_SHA256, "python_source": ARCHIVE_URL,
                     "aster_version": version, "wheel_sha256": digest(wheel), "packages": packages}
         (runtime / "runtime-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -263,7 +267,8 @@ def main() -> None:
     args = parser.parse_args()
     manifest = build(args.wheel, args.output, args.cache_dir)
     print(json.dumps({"output": str(args.output.resolve()), "python": PYTHON_VERSION,
-                      "aster": manifest["aster_version"], "dependencies": len(manifest["packages"])}))
+                      "aster": manifest["aster_version"], "dependencies": len(manifest["packages"]),
+                      "command_sandbox": manifest["command_sandbox"]}))
 
 
 if __name__ == "__main__":

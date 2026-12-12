@@ -517,6 +517,15 @@ describe("tool error explanations", () => {
     ).toBe("远端请求未成功");
   });
 
+  it("shows safe sandbox diagnostics only when non-execution is known", () => {
+    const failure = result("sandbox", "private native diagnostics");
+    const summary = toolErrorSummary(failure, "process_exec");
+    expect(summary?.title).toBe("沙箱未能启动命令");
+    expect(JSON.stringify(summary)).not.toContain("private native diagnostics");
+    const unknown = result("sandbox", "private", { outcome: "unknown" });
+    expect(toolErrorSummary(unknown, "shell_exec")?.title).toBe("执行结果待核验");
+  });
+
   it("keeps unknown outcomes separate from ordinary errors and does not advise automatic retry", () => {
     const message = result("timeout", "private remote response", {
       outcome: "unknown",

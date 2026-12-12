@@ -13,6 +13,8 @@ class Body(BaseModel):
 
 class Update(Body):
     expected_revision: str = Field(min_length=64, max_length=64)
+    sandbox: dict | None = None
+    confirm_full_access: bool = False
     mcp_servers: list[dict] | None = None
     hooks: list[dict] | None = None
     permissions: dict | None = None
@@ -50,7 +52,7 @@ def create_management_router(coordinator):
 
     @router.patch("")
     async def update(body: Update):
-        values = body.model_dump(exclude_unset=True, exclude={"expected_revision"})
+        values = body.model_dump(exclude_unset=True, exclude={"expected_revision", "confirm_full_access"})
         previous_embedding = None
         if "embedding" in values:
             try:
@@ -59,7 +61,7 @@ def create_management_router(coordinator):
                 pass  # A valid replacement may repair an invalid previous value.
         # Commit against the revision observed by the operator instead of blind replacement.
         # Only explicitly supplied fields participate in this configuration patch.
-        manager.update(body.expected_revision, values)
+        manager.update(body.expected_revision, values, confirm_full_access=body.confirm_full_access)
         # Invalidate connection state after the configuration update has committed.
         # Subsequent dispatch must not reuse extensions captured under the previous settings.
         if "mcp_servers" in values:

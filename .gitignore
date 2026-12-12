@@ -33,6 +33,8 @@ desktop/node_modules/
 !/docs/feishu-task-sources.md
 !/docs/task-triage.md
 !/docs/windows-operations.md
+!/docs/windows-sandbox.md
+!/docs/subagents.md
 /AGENTS.md
 /HANDOFF.md
 /STATUS.md

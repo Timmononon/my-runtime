@@ -167,6 +167,12 @@ class SkillScope:
             skill.allowed_tools is None or name in skill.allowed_tools for skill in self._active.values()
         )
 
+    def check_command_environment(self, skill_name: str) -> None:
+        """Validate activation without resolving a secret for a restricted subprocess."""
+        skill = self._active.get(skill_name)
+        if skill is None or skill.secrets:
+            raise PermissionError("A sandboxed command requires an active Skill without secrets")
+
     def environment(self, base_env: dict[str, str], *, skill_name: str | None = None) -> dict[str, str]:
         env = dict(base_env)
         if skill_name is None:

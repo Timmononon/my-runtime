@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import math
 import os
 import signal
 import subprocess
@@ -14,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import psutil
+
+from aster.sandbox import SandboxPolicy, native
 
 MEMORY_CAPTURE_LIMIT_ERROR = "Process output exceeded the bounded in-memory capture limit"
 
@@ -109,6 +112,8 @@ class ProcessResult:
     artifacts: list[dict] = field(default_factory=list)
     duration: float = 0
     error: str | None = None
+    not_executed: bool = False
+    unknown: bool = False
 
 
 class ProcessSupervisor:
@@ -124,11 +129,16 @@ class ProcessSupervisor:
                   cancel: asyncio.Event | None = None, env: dict[str, str] | None = None,
                   timeout: float = 60, encoding: str = "utf-8",
                   on_cancel: Callable[[], None] | None = None, session_id: str | None = None,
-                  persist_output: bool = True) -> ProcessResult:
+                  persist_output: bool = True, sandbox: SandboxPolicy | None = None,
+                  sandbox_guard: Callable[[], None] | None = None) -> ProcessResult:
         if not argv or not all(isinstance(arg, str) and "\0" not in arg for arg in argv):
             raise ValueError("argv must be a non-empty string list without NUL")
-        if timeout <= 0:
+        if timeout <= 0 or not math.isfinite(timeout):
             raise ValueError("timeout must be positive")
+        if sandbox is not None and not isinstance(sandbox, SandboxPolicy):
+            raise ValueError("Invalid process sandbox policy")
+        # Fail before launch for unknown or non-text codecs.
+        b"test".decode(encoding, errors="replace")
         if type(persist_output) is not bool:
             raise ValueError("persist_output must be a boolean")
         stopped = threading.Event()
@@ -137,46 +147,102 @@ class ProcessSupervisor:
                 raise RuntimeError("Process supervisor is closed")
             self._pending.add(stopped)
         task = asyncio.create_task(asyncio.to_thread(
-            self._run, argv, Path(cwd), Path(artifact_dir), cancel, stopped, env, timeout, encoding, on_cancel, session_id,
-            persist_output
+            self._run, list(argv), Path(cwd), Path(artifact_dir), cancel, stopped, dict(env or {}), timeout,
+            encoding, on_cancel, session_id, persist_output, sandbox, sandbox_guard
         ))
         try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            stopped.set()
-            # Do not abandon the owner while the OS process is still alive.
-            return await asyncio.shield(task)
+            while True:
+                try:
+                    return await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    stopped.set()
+                    if task.done():
+                        return task.result()
+                    # Do not abandon the owner while the OS process is still alive.
         finally:
             with self._lock:
                 self._pending.discard(stopped)
 
     def _run(self, argv, cwd, artifact_dir, cancel, stopped, env, timeout, encoding, on_cancel, session_id,
-             persist_output=True):
+             persist_output=True, sandbox=None, sandbox_guard=None):
         start = time.monotonic()
         if stopped.is_set() or (cancel and cancel.is_set()):
-            return ProcessResult(None, cancelled=True)
-        artifact_dir.mkdir(parents=True, exist_ok=True)
-        # Build a child environment without mutating the host process environment.
-        # Concurrent invocations can supply different overrides independently.
-        merged_env = os.environ.copy()
-        merged_env.update(env or {})
-        job = WindowsJob() if os.name == "nt" else None
+            return ProcessResult(None, cancelled=True, not_executed=True)
+        restricted = sandbox is not None and sandbox.restricted
+        scope = contextlib.ExitStack()
+        job = None
+        resumed = False
         process = None
         readers = []
         captures = {}
         result = ProcessResult(None)
+
+        def before_spawn():
+            if sandbox_guard:
+                try:
+                    sandbox_guard()
+                except Exception:  # noqa: BLE001 - do not expose configuration or secret references
+                    raise native.NativeSandboxError("Sandbox authorization changed.", started=False) from None
+            result.cancelled = stopped.is_set() or bool(cancel and cancel.is_set())
+            result.timed_out = time.monotonic() - start >= timeout
+            return result.cancelled or result.timed_out
+
+        def terminate():
+            if restricted:
+                process.kill()
+            elif job:
+                # Assignment may have failed before the suspended child became
+                # a job member. Popen.kill uses our original process handle on
+                # Windows. Never reopen a potentially reused PID to kill it.
+                try:
+                    job.terminate()
+                finally:
+                    if not resumed and process.poll() is None:
+                        process.kill()
+            else:
+                os.killpg(process.pid, signal.SIGKILL)
+
         try:
-            # Windows children start suspended until the owning Job can contain them.
-            # POSIX children instead start a separate session for owned group cleanup.
-            options = {"creationflags": 0x00000004 | 0x08000000} if job else {"start_new_session": True}
-            process = subprocess.Popen(argv, cwd=cwd, env=merged_env, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            if restricted:
+                from aster.sandbox.launch import prepare_launch
+
+                if os.name != "nt":
+                    raise native.NativeSandboxError("Windows MXC requires supported Windows.", started=False)
+                request = scope.enter_context(prepare_launch(sandbox, argv, cwd, env, timeout))
+                process = native.spawn(request, cancelled=before_spawn)
+            else:
+                # Only trusted host services and explicitly unrestricted commands use Popen.
+                # Build a child environment without mutating the host process environment.
+                # Concurrent invocations can supply different overrides independently.
+                merged_env = os.environ.copy()
+                merged_env.update(env or {})
+                job = WindowsJob() if os.name == "nt" else None
+                # Windows children start suspended until the owning Job can contain them.
+                # POSIX children instead start a separate session for owned group cleanup.
+                options = {"creationflags": 0x00000004 | 0x08000000} if job else {"start_new_session": True}
+                if before_spawn():
+                    result.not_executed = True
+                    return result
+                process = subprocess.Popen(argv, cwd=cwd, env=merged_env, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, **options)
             result.pid = process.pid
-            with self._lock:
-                self._active[process.pid] = stopped
-                self._owners[process.pid] = (session_id, psutil.Process(process.pid).create_time())
+            try:
+                identity = psutil.Process(process.pid)
+                created = identity.create_time()
+                if restricted and identity.ppid() != os.getpid():
+                    raise psutil.NoSuchProcess(process.pid)
+            except psutil.NoSuchProcess:
+                # A fast MXC command can exit before registration.
+                if process.poll() is None:
+                    raise
+            else:
+                with self._lock:
+                    self._active[process.pid] = stopped
+                    self._owners[process.pid] = (session_id, created)
             if job:
                 job.assign_and_resume(process.pid)
+                resumed = True
             for name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
                 identity = uuid.uuid4().hex
                 path = artifact_dir / f"{identity}-{name}.txt"
@@ -187,7 +253,7 @@ class ProcessSupervisor:
                     try:
                         # Sensitive CLI envelopes remain in bounded memory when
                         # persistence is disabled. No raw stream file is opened.
-                        with target.open("wb") if persist_output else contextlib.nullcontext() as output:
+                        with target.open("xb") if persist_output else contextlib.nullcontext() as output:
                             while block := stream.read(8192):
                                 data["size"] += len(block)
                                 remaining = max(0, self.output_bytes - data["written"])
@@ -198,7 +264,7 @@ class ProcessSupervisor:
                                 space = max(0, capture_limit - len(data["preview"]))
                                 data["preview"].extend(block[:space])
                     except Exception as exc:  # noqa: BLE001 - reader failure must terminate its owner
-                        data["error"] = str(exc)
+                        data["error"] = "Command output collection failed" if sandbox else str(exc)
                         stopped.set()
                     finally:
                         stream.close()
@@ -214,39 +280,77 @@ class ProcessSupervisor:
                         try:
                             on_cancel()
                         except Exception as exc:  # noqa: BLE001 - caller's cleanup must not skip Job termination
-                            result.error = f"External cancellation failed: {exc}"
-                    if job:
-                        job.terminate()
-                    else:
-                        os.killpg(process.pid, signal.SIGKILL)
+                            result.error = ("External cancellation failed" if sandbox
+                                            else f"External cancellation failed: {exc}")
+                    terminate()
                     break
                 time.sleep(0.025)
             result.exit_code = process.wait(timeout=10)
+            if restricted:
+                result.timed_out |= process.timed_out
         except Exception as exc:  # noqa: BLE001 - always reap owned OS processes on infrastructure errors
-            result.error = str(exc)
-            if process and process.poll() is None:
-                if job:
-                    job.terminate()
-                else:
-                    os.killpg(process.pid, signal.SIGKILL)
-                result.exit_code = process.wait(timeout=10)
+            if isinstance(exc, native.NativeSandboxError):
+                result.error = str(exc)
+                result.pid = result.pid or exc.pid
+                result.unknown = exc.started
+            elif sandbox:
+                result.error = ("Command startup failed. Check sandbox support, executable, environment "
+                                "and workspace permissions." if not process else "Command supervision failed.")
+            else:
+                result.error = str(exc)
+            result.not_executed = process is None and not result.unknown
+            if process:
+                try:
+                    if process.poll() is None:
+                        terminate()
+                    result.exit_code = process.wait(timeout=10)
+                except Exception:  # noqa: BLE001 - still release the owning job below
+                    result.error = "Process tree shutdown could not be confirmed."
         finally:
+            # Stop advertising the identity before releasing the OS handle that
+            # keeps it unambiguous. A later launch can reuse the numeric PID.
+            if process:
+                with self._lock:
+                    if self._active.get(process.pid) is stopped:
+                        self._active.pop(process.pid, None)
+                        self._owners.pop(process.pid, None)
             # A bounded tool never leaves detached descendants running after its
             # root exits. Job close also closes inherited pipes held by children.
-            if job:
-                job.close()
-            elif process:
-                try:
+            try:
+                if restricted and process:
+                    process.release_job()
+                elif job:
+                    job.close()
+                elif process:
                     os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            except ProcessLookupError:
+                pass
+            except Exception:  # noqa: BLE001 - continue draining and release the launch scope
+                result.error = "Process tree cleanup failed."
             for thread in readers:
                 thread.join(timeout=10)
                 if thread.is_alive():
                     result.error = "Output reader did not finish after process-tree cleanup"
+            try:
+                if restricted and process:
+                    process.close()
+                elif process:
+                    # Thread creation itself may have failed before a reader
+                    # acquired its stream on the host path.
+                    for stream in (process.stdout, process.stderr)[len(readers):]:
+                        stream.close()
+            except OSError:
+                result.error = "Process stream cleanup failed."
+            try:
+                scope.close()
+            except Exception:  # noqa: BLE001 - cleanup errors may contain private paths
+                result.error = "Command sandbox cleanup failed."
             for name, (capture, path, identity) in captures.items():
-                setattr(result, name, bytes(capture["preview"]).decode(encoding, errors="replace"))
-                if persist_output:
+                try:
+                    setattr(result, name, bytes(capture["preview"]).decode(encoding, errors="replace"))
+                except (UnicodeError, LookupError, ValueError, TypeError):
+                    result.error = "Command output decoding failed."
+                if persist_output and not capture["error"] and path.is_file():
                     result.artifacts.append({"artifact_id": identity, "path": str(path), "type": "text/plain",
                                              "size": capture["written"], "stream": name,
                                              "total_bytes": capture["size"],
@@ -255,11 +359,8 @@ class ProcessSupervisor:
                     result.error = capture["error"]
                 elif not persist_output and capture["size"] > self.output_bytes:
                     result.error = MEMORY_CAPTURE_LIMIT_ERROR
-            if process:
-                with self._lock:
-                    self._active.pop(process.pid, None)
-                    self._owners.pop(process.pid, None)
             result.duration = time.monotonic() - start
+            result.unknown |= bool(process and (result.timed_out or result.cancelled or result.error))
         return result
 
     def inspect(self, session_id):

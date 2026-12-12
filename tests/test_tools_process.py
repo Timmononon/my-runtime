@@ -10,6 +10,7 @@ import pytest
 
 from aster.domain import ToolContext
 from aster.platform.processes import ProcessSupervisor
+from aster.sandbox import SandboxPolicy
 from aster.tools.process import ProcessTool
 
 
@@ -108,7 +109,8 @@ async def test_real_powershell_unicode(tmp_path, backend, executable):
     if not shutil.which(executable):
         pytest.skip(f"{backend} is not installed")
     tool = ProcessTool(ProcessSupervisor(), shell=True)
-    context = ToolContext("s", "r", tmp_path, tmp_path / "artifacts", asyncio.Event())
+    context = ToolContext("s", "r", tmp_path, tmp_path / "artifacts", asyncio.Event(),
+                          services={"sandbox": SandboxPolicy("danger-full-access", True, tmp_path, (tmp_path,))})
     result = await tool.execute({"backend": backend, "script": "[Console]::WriteLine('中文 空格')"}, context)
     assert not result.is_error, result.content
     assert "中文 空格" in result.content
@@ -136,7 +138,8 @@ async def test_wsl_process_group_timeout(tmp_path):
                                     ["wsl", "--distribution", "Ubuntu-22.04", "--exec", "/bin/true"],
                                     capture_output=True, timeout=30, check=False)
     assert warmed.returncode == 0
-    context = ToolContext("s", "wsl", tmp_path, tmp_path / "artifacts", asyncio.Event())
+    context = ToolContext("s", "wsl", tmp_path, tmp_path / "artifacts", asyncio.Event(),
+                          services={"sandbox": SandboxPolicy("danger-full-access", True, tmp_path, (tmp_path,))})
     tool = ProcessTool(ProcessSupervisor(), shell=True)
     result = await tool.execute({"backend": "wsl", "distribution": "Ubuntu-22.04", "linux_cwd": "/tmp",
                                  "script": "printf 'ASTER_PID=%s\\n' \"$$\"; sleep 90", "timeout": 3}, context)

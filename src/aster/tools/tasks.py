@@ -5,6 +5,7 @@ import json
 
 from aster.domain import ToolContext, ToolResult, ToolSpec
 from aster.state import StateError
+from aster.tasks.subagents import SUBAGENT_MODES
 
 _WORKER = {
     "type": "object",
@@ -20,8 +21,9 @@ _WORKER = {
 
 
 class TaskTool:
-    def __init__(self, action):
+    def __init__(self, action, *, subagents="off"):
         self.action = action
+        self.subagents = subagents
         common = {"ticket_id": {"type": "string", "minLength": 1, "maxLength": 200}}
         if action == "delegate":
             fields = {
@@ -31,6 +33,33 @@ class TaskTool:
             }
             required, risk = ["title", "goal"], "execute"
             description = "Delegate disjoint scoped work to independent Workers and persist a task summary"
+            if subagents != "off":
+                if subagents not in SUBAGENT_MODES:
+                    raise ValueError("Unknown subagent mode")
+                roles = ["reader", "worker"] if subagents == "work" else ["reader"]
+                goal = {"type": "string", "minLength": 1, "maxLength": 8000}
+                paths = {"type": "array", "maxItems": 24, "uniqueItems": True,
+                         "items": {"type": "string", "minLength": 1, "maxLength": 1024}}
+                assignment = {
+                    "type": "object", "additionalProperties": False, "required": ["title", "goal"],
+                    "properties": {"title": fields["title"], "goal": goal,
+                                   "role": {"enum": roles, "default": "reader"},
+                                   "weight": {"type": "integer", "minimum": 1, "maximum": 100, "default": 1},
+                                   "required_reads": {**paths, "description": "Required inputs relative to the original "
+                                                      "workspace. For selected attachments use their exact attachment IDs."},
+                                   "required_writes": {**paths, "description": "Required output files. Only for a worker."},
+                                   "profile": {"type": "string", "minLength": 1, "maxLength": 128},
+                                   "attachments": {"type": "array", "maxItems": 20, "uniqueItems": True,
+                                                   "items": {"type": "string", "minLength": 1, "maxLength": 128}}},
+                }
+                fields.update(goal=goal, workers={"type": "array", "minItems": 1, "maxItems": 4, "items": assignment})
+                required = ["title", "goal", "workers"]
+                description = ("Assign one batch of 1–4 independent subagents for this turn. "
+                               "Give each a self-contained goal and disjoint scope. Declare required files "
+                               "in required_reads / required_writes. Give more complex assignments a higher weight. "
+                               "The Runtime waits for results before your final synthesis. "
+                               + ("Only local readers are allowed." if subagents != "work" else
+                                  "Defaults to reader. Set role=worker only for authorized actions."))
         elif action == "list":
             fields, required, risk = {}, [], "read"
             description = "List local tasks belonging to this conversation without waiting for Workers"
@@ -59,8 +88,14 @@ class TaskTool:
                     # A Worker may inspect its task but cannot create another delegation layer.
                     # New worker admission remains with the source conversation and its ledger.
                     raise PermissionError("Workers cannot recursively delegate tasks")
+                if self.subagents != "off":
+                    ticket_id = service.create_subagent_ticket(context, arguments, self)
+                    receipt = {"ticket_id": ticket_id}
+                    return ToolResult(json.dumps(receipt), data=receipt)
                 execution_id = context.services.get("tool_execution_id")
                 store = context.services["store"]
+                if store.run_request(context.run_id).get("subagents", "off") != "off":
+                    raise PermissionError("This turn requires the scoped subagent delegation contract")
                 entry = next((item for item in store.tool_executions(context.run_id)
                               if item["id"] == execution_id and item["tool_name"] == self.spec.name
                               and item["state"] == "dispatching"), None)
@@ -98,5 +133,5 @@ class TaskTool:
             return ToolResult(str(error), True, "validation", "not_executed")
 
 
-def build_task_tools():
-    return [TaskTool(action) for action in ("delegate", "list", "get", "cancel")]
+def build_task_tools(*, subagents="off"):
+    return [TaskTool("delegate", subagents=subagents), *(TaskTool(action) for action in ("list", "get", "cancel"))]

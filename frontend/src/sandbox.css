@@ -1,0 +1,74 @@
+.runtime-settings .sandbox-settings {
+  margin-top: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.sandbox-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 14px;
+}
+.runtime-settings .sandbox-heading h4 {
+  margin: 0;
+}
+.sandbox-check,
+.sandbox-saved,
+.sandbox-caption,
+.sandbox-warning,
+.sandbox-danger,
+.pending-card .sandbox-approval {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.65;
+}
+.sandbox-check[data-available="false"],
+.sandbox-warning,
+.sandbox-danger,
+.pending-card .sandbox-approval[data-full="true"] {
+  color: var(--danger);
+}
+.sandbox-caption,
+.sandbox-warning,
+.sandbox-danger p {
+  margin: 6px 0 0;
+}
+.sandbox-saved {
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.sandbox-danger {
+  padding: 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--danger) 6%, var(--panel));
+}
+.sandbox-danger .check-field {
+  color: inherit;
+  margin-bottom: 0;
+}
+.sandbox-settings .check-field input {
+  flex: none;
+  accent-color: var(--accent);
+}
+.runtime-settings .sandbox-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+.sandbox-actions > span {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 12px;
+}
+.pending-card .sandbox-approval {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
+}

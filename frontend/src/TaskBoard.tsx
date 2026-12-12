@@ -61,7 +61,7 @@ type Props = {
   selected: string | null;
   sourceWritable: boolean;
   ensureSession: () => Promise<string>;
-  onOpenSession: (id: string) => void;
+  onOpenSession: (id: string, parentRun?: string) => void;
   agents: ManagedAgent[];
   initialTicketId?: string | null;
   onOpenGithub?: (sourceId: string) => void;
@@ -737,7 +737,10 @@ export default function TaskBoard({
                       <Button
                         variant="outline"
                         size="sm"
-                        onPress={() => onOpenSession(ticket.source_session_id)}
+                        onPress={() => onOpenSession(
+                          ticket.source_session_id,
+                          ticket.origin === "subagent" ? ticket.parent_run_id || undefined : undefined,
+                        )}
                       >
                         <Icon name="chat" size={15} />
                         来源对话
@@ -770,13 +773,14 @@ export default function TaskBoard({
                         <Alert.Indicator />
                         <Alert.Content>
                           <Alert.Description>
-                            先在工作对话中核验结果并登记证据，再按 Runtime
-                            的恢复流程继续。
+                            {ticket.origin === "subagent"
+                              ? "打开来源对话，在该轮分工中核对实际结果并登记证据。"
+                              : "先在工作对话中核验结果并登记证据，再按 Runtime 的恢复流程继续。"}
                           </Alert.Description>
                         </Alert.Content>
                       </Alert>
                     )}
-                    {!!ticket.summary && (
+                    {!!ticket.summary && (ticket.origin !== "subagent" || ticket.state === "completed") && (
                       <section className="task-result">
                         <h3>
                           {ticket.state === "completed"
@@ -818,7 +822,7 @@ export default function TaskBoard({
                           {worker.error && (
                             <p className="task-worker-error">{worker.error}</p>
                           )}
-                          {worker.answer && (
+                          {worker.answer && (ticket.origin !== "subagent" || worker.state === "completed") && (
                             <details
                               className="task-worker-result"
                               open={worker.state === "failed" || undefined}

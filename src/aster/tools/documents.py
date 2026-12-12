@@ -7,7 +7,9 @@ from pathlib import Path
 from jsonschema import validate
 
 from aster.domain import ToolContext, ToolResult, ToolSpec
+from aster.platform.filesystem import digest
 from aster.platform.processes import ProcessSupervisor
+from aster.sandbox.parser import parser_denial, run_parser
 from aster.tools.files import TEXT, artifact, bounded_result, failure, read_path, schema
 
 
@@ -112,27 +114,40 @@ class DocumentTool:
     async def execute(self, arguments: dict, context: ToolContext) -> ToolResult:
         try:
             validate(arguments, self.spec.parameters)
+            if denied := parser_denial(context):
+                return denied
+            if context.cancel.is_set():
+                return ToolResult("Cancelled before document extraction", True, "cancelled", "not_executed")
             path = read_path(arguments["path"], context)
             if self.extension and path.suffix.lower() != "." + self.extension:
                 raise ValueError(f"Expected a .{self.extension} file")
             if path.stat().st_size > 100_000_000:
                 raise ValueError("Document exceeds 100 MB input budget")
-            result = await self.supervisor.run(
-                [sys.executable, "-m", "aster.tools.documents", str(path), str(arguments.get("max_units", 1000)),
-                 str(arguments.get("max_chars", 2_000_000))], cwd=context.cwd,
-                artifact_dir=context.artifact_dir, cancel=context.cancel, timeout=arguments.get("timeout", 120),
-                env={"PYTHONIOENCODING": "utf-8"})
+            if not path.is_file():
+                raise ValueError("Document input must be a file")
+            before = digest(path)
+            result = await run_parser(self.supervisor, context, path, arguments)
             if result.cancelled or result.timed_out or result.exit_code != 0 or result.error:
                 category = "cancelled" if result.cancelled else "timeout" if result.timed_out else "document"
                 return ToolResult(f"Document extraction failed: {result.error or result.stderr or category}",
                                   True, category, artifacts=result.artifacts)
             output = next(item for item in result.artifacts if item["stream"] == "stdout")
             payload = json.loads(Path(output["path"]).read_text(encoding="utf-8"))
+            if (set(payload) != {"source", "format", "units", "warnings", "method"}
+                    or payload["source"] != str(path) or payload["format"] != path.suffix.lower()[1:]
+                    or payload["method"] != "native-python-text-extraction"):
+                raise ValueError("Invalid document extraction result")
+            if read_path(arguments["path"], context) != path or digest(path) != before:
+                raise ValueError("Source changed during extraction; retry the read")
             text = "\n\n".join(f"{json.dumps(unit['location'], ensure_ascii=False)}\n{unit['text']}"
                                for unit in payload["units"])
             if payload["warnings"]:
                 text += "\n\nWarnings: " + "; ".join(payload["warnings"])
             answer = bounded_result(text, context, data={key: value for key, value in payload.items() if key != "units"})
+            if (context.services.get("task_binding") or {}).get("subagent_mode"):
+                from aster.tasks.evidence import document_locations
+
+                answer.data.update(sha256=before, **document_locations(payload["units"]))
             answer.artifacts.append(artifact(Path(output["path"]), context, "application/json", kind="document-extraction"))
             return answer
         except Exception as exc:  # noqa: BLE001 - tool boundary serializes extraction failures

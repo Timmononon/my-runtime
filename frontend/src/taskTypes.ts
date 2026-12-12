@@ -38,6 +38,7 @@ export interface TaskWorker {
 }
 export interface TaskTicket {
   id: string;
+  origin?: string;
   source_session_id: string;
   parent_run_id: string | null;
   title: string;

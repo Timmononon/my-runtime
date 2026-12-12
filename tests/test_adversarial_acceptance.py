@@ -24,6 +24,7 @@ from aster.maintenance import autostart_definition, backup_bundle, resolve_artif
 from aster.platform.processes import ProcessSupervisor
 from aster.policy import ApprovalBroker, PermissionPolicy
 from aster.providers.deepseek import encode_messages
+from aster.sandbox import SandboxPolicy
 from aster.service.coordinator import RunCoordinator
 from aster.state import Store
 from aster.tools.process import ProcessTool
@@ -344,7 +345,8 @@ async def test_requested_process_timeout_is_not_silently_capped_at_sixty_seconds
     call = ToolCall("long-process", "process_exec", {"executable": sys.executable,
                     "argv": ["-c", "import time; time.sleep(61); print('finished after 61 seconds')"], "timeout": 70})
     model = FakeModel([ModelTurn(tool_calls=[call]), ModelTurn(text="done")])
-    engine = Engine(model, Registry([tool]), store, policy=PermissionPolicy(allowed_tools={"process_exec"}))
+    engine = Engine(model, Registry([tool]), store, policy=PermissionPolicy(allowed_tools={"process_exec"}),
+                    services={"sandbox": SandboxPolicy("danger-full-access", True, tmp_path, (tmp_path,))})
     try:
         outcome = await engine.run(session["id"], "run with requested timeout")
         assert outcome.status == "completed"

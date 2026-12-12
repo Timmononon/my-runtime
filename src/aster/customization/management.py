@@ -17,10 +17,11 @@ from aster.customization.transactions import commit_agent_pair, recover_manageme
 from aster.mcp import MCPServerConfig
 from aster.platform.filesystem import FileLock, atomic_write
 from aster.providers.profiles import endpoint_url
+from aster.sandbox import normalize_sandbox, sandbox_status
 from aster.state import StateError
 
 PERMISSION_KEYS = ("allowed_tools", "denied_tools", "ask_tools", "auto_approve_tools")
-GLOBAL_FIELDS = {"mcp_servers", "hooks", "permissions", "embedding", "auto_memory", "web_search", "browser"}
+GLOBAL_FIELDS = {"mcp_servers", "hooks", "permissions", "embedding", "auto_memory", "web_search", "browser", "sandbox"}
 REDACTED = "<redacted>"
 
 
@@ -264,19 +265,36 @@ class ManagementService:
         HookManager(hooks, None)
         return [{**asdict(hook), "args": list(hook.args)} for hook in hooks]
 
-    def update(self, expected_revision, changes):
+    def update(self, expected_revision, changes, *, confirm_full_access=False):
         try:
             with FileLock(self.lock):
                 recover_management_transactions(self.root)
                 if expected_revision != self.revision():
                     raise ManagementConflict()
-                if set(changes) - GLOBAL_FIELDS:
+                if (set(changes) - GLOBAL_FIELDS or type(confirm_full_access) is not bool
+                        or confirm_full_access and "sandbox" not in changes):
                     raise ManagementValidation()
                 before = read_yaml(self._path("config.yaml"))
                 candidate = copy.deepcopy(before)
                 for key, value in changes.items():
                     if key == "permissions":
                         value = permissions(value)
+                    elif key == "sandbox":
+                        if not isinstance(value, dict) or not value:
+                            raise ManagementValidation()
+                        try:
+                            previous = normalize_sandbox(before.get(key, {}))
+                        except ValueError:
+                            # Repair an invalid hand-written file only with an explicit mode.
+                            if "mode" not in value:
+                                raise ManagementValidation() from None
+                            previous = normalize_sandbox({})
+                        if "mode" not in value:
+                            value = {**previous, **value}
+                        value = normalize_sandbox(value)
+                        if (value["mode"] == "danger-full-access"
+                                and previous["mode"] != value["mode"] and not confirm_full_access):
+                            raise ManagementValidation()
                     elif key == "mcp_servers":
                         value = self._mcp(value, before.get(key, []))
                     elif key == "hooks":
@@ -448,7 +466,14 @@ class ManagementService:
         from aster.memory.auto_capture import validate_auto_memory_config
         from aster.memory.semantic import embedding_status, validate_embedding_config
         auto_memory = validate_auto_memory_config(data.get("auto_memory", {}))
+        status = sandbox_status()
+        try:
+            sandbox = normalize_sandbox(data.get("sandbox", {}))
+        except ValueError:
+            sandbox = normalize_sandbox({"mode": "read-only"})
+            status.update(available=False, reason="Invalid command sandbox configuration. Save a valid mode.")
         return {"schema_version": 1, "revision": revision, "agents": agents, "mcp_servers": servers,
+                "sandbox": sandbox, "sandbox_status": status,
                 "hooks": hooks, "permissions": permissions(data.get("permissions", {})),
                 "extensions": {"embedding": validate_embedding_config(data.get("embedding", {})),
                                "embedding_status": embedding_status(data.get("embedding", {}), self.coordinator.providers,

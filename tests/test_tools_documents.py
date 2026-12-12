@@ -10,7 +10,15 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from aster.domain import ToolContext
 from aster.platform.processes import ProcessSupervisor
+from aster.sandbox import SandboxPolicy
 from aster.tools.documents import DocumentTool
+
+
+def synthetic_context(tmp_path):
+    # These fixtures exercise format support independently of Windows MXC.
+    policy = SandboxPolicy("danger-full-access", True, tmp_path / "state", (tmp_path,))
+    return ToolContext("s", "r", tmp_path, tmp_path / "artifacts", asyncio.Event(),
+                       services={"sandbox": policy})
 
 
 async def test_four_document_formats_with_source_locations(tmp_path):
@@ -39,7 +47,7 @@ async def test_four_document_formats_with_source_locations(tmp_path):
     page[NameObject("/Contents")] = writer._add_object(stream)
     writer.write(tmp_path / "sample.pdf")
     tool = DocumentTool(ProcessSupervisor())
-    context = ToolContext("s", "r", tmp_path, tmp_path / "artifacts", asyncio.Event())
+    context = synthetic_context(tmp_path)
     for extension, expected, key in (("docx", "Document fact", "paragraph"), ("xlsx", "Workbook fact", "cell"),
                                      ("pptx", "Slide fact", "slide"), ("pdf", "PDF fact", "page")):
         result = await tool.execute({"path": f"sample.{extension}"}, context)
@@ -54,7 +62,7 @@ async def test_scanned_pdf_explicit_ocr_warning(tmp_path):
     writer = PdfWriter()
     writer.add_blank_page(width=100, height=100)
     writer.write(tmp_path / "scan.pdf")
-    context = ToolContext("s", "r", tmp_path, tmp_path / "artifacts", asyncio.Event())
+    context = synthetic_context(tmp_path)
     result = await DocumentTool(ProcessSupervisor()).execute({"path": "scan.pdf"}, context)
     assert not result.is_error, result.content
     assert "OCR may be required" in result.content
@@ -68,7 +76,7 @@ async def test_document_budget_and_corruption_have_explicit_results(tmp_path):
     (tmp_path / "broken.docx").write_bytes(b"not a valid Office zip file")
     supervisor = ProcessSupervisor()
     tool = DocumentTool(supervisor)
-    context = ToolContext("s", "r", tmp_path, tmp_path / "artifacts", asyncio.Event())
+    context = synthetic_context(tmp_path)
     try:
         limited = await tool.execute({"path": "long.docx", "max_units": 2, "max_chars": 25}, context)
         assert not limited.is_error and "Extraction budget reached" in limited.content

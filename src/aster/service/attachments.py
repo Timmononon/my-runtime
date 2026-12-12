@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import uuid
 import zipfile
@@ -13,6 +14,7 @@ from aster.domain import Message
 from aster.maintenance import resolve_artifact
 from aster.platform.filesystem import atomic_write
 from aster.providers.images import inspect_image, prepare_model_image
+from aster.sandbox.paths import attachment_path
 
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 OFFICE_MIMES = {
@@ -108,9 +110,36 @@ class AttachmentService:
         if lineage and lineage.get("closed_at") is not None:
             raise PermissionError("Closed side chats cannot receive or submit attachments")
 
+    def _supervised_binding(self, session_id):
+        tasks = getattr(self.store, "_task_service", None)
+        binding = tasks.worker_binding(session_id) if tasks else None
+        return binding if binding and binding.get("subagent_mode") else None
+
+    def subagent_grant(self, owner_session_id, attachment_id):
+        """Freeze a specific already registered file, never a parent directory."""
+        if self._supervised_binding(owner_session_id):
+            raise PermissionError("A subagent cannot grant attachments")
+        _, record = self.resolve(owner_session_id, attachment_id)
+        return {k: record[k] for k in ("attachment_id", "filename", "path", "size", "sha256")}
+
+    def validate_subagent_grants(self, binding):
+        grants = binding.get("attachment_grants", [])
+        if not grants:
+            return
+        if binding.get("retired"):
+            raise PermissionError("Original attachment owner is unavailable")
+        parent = self.store.run_request(binding["parent_run_id"])
+        approved = parent.get("subagent_options", {}).get("attachment_snapshots", {})
+        for grant in grants:
+            aid = grant["attachment_id"]
+            if (approved.get(aid) != grant or self.subagent_grant(binding["source_session_id"], aid) != grant):
+                raise PermissionError("A shared attachment has changed")
+
     def register_bytes(self, session_id: str, filename: str, content: bytes,
                        mime_type: str | None = None) -> dict:
         self._require_open(session_id)
+        if self._supervised_binding(session_id):
+            raise PermissionError("A subagent cannot register additional attachments")
         filename = clean_filename(filename)
         info = inspect_content(filename, content, mime_type)
         identity = "att_" + uuid.uuid4().hex
@@ -145,18 +174,35 @@ class AttachmentService:
 
     def register_path(self, session_id: str, path: str | Path, mime_type: str | None = None) -> dict:
         self._require_open(session_id)
+        if self._supervised_binding(session_id):
+            raise PermissionError("A subagent cannot register additional attachments")
         session = self.store.get_session(session_id)
-        root = Path(session["cwd"]).resolve()
-        path = Path(path)
-        path = (root / path).resolve(strict=True) if not path.is_absolute() else path.resolve(strict=True)
-        if not path.is_relative_to(root) or not path.is_file():
-            raise PermissionError("Only regular files inside this session's working directory can be attached by path")
-        if path.stat().st_size > MAX_ATTACHMENT_BYTES:
-            raise ValueError("Attachment exceeds 25 MiB")
-        return self.register_bytes(session_id, path.name, path.read_bytes(), mime_type)
+        cwd, raw = Path(session["cwd"]), str(path)
+        try:
+            source = attachment_path(self.data_dir, cwd, raw)
+            with source.open("rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if opened.st_nlink != 1 or not os.path.samestat(opened, source.lstat()):
+                    raise PermissionError
+                content = stream.read(MAX_ATTACHMENT_BYTES + 1)
+                checked = attachment_path(self.data_dir, cwd, raw)
+                if checked != source or not os.path.samestat(opened, checked.lstat()):
+                    raise PermissionError
+        except FileNotFoundError:
+            raise FileNotFoundError("Attachment source not found") from None
+        except (OSError, ValueError):
+            raise PermissionError("Only permitted local workspace documents can be attached by path") from None
+        return self.register_bytes(session_id, source.name, content, mime_type)
 
     def list(self, session_id: str) -> list[dict]:
         self.store.get_session(session_id)
+        if binding := self._supervised_binding(session_id):
+            grants = {g["attachment_id"]: g for g in binding.get("attachment_grants", [])}
+            if binding.get("retired") or not grants or self._supervised_binding(binding["source_session_id"]):
+                return []
+            return [record for record in self.list(binding["source_session_id"])
+                    if (grant := grants.get(record["attachment_id"]))
+                    and all(record.get(k) == v for k, v in grant.items())]
         inherited = getattr(self.store, "inherited_attachment_ids", lambda sid: set())(session_id)
         with self.store._lock:
             rows = self.store.connection.execute(

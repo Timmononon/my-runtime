@@ -188,6 +188,18 @@ class TurnMemoryCapture:
         self.saved = self.duplicates = self.conflicts = 0
         self.dispatcher = None
         self.previous_execution_ids = {entry["id"] for entry in self.store.tool_executions(run["id"])}
+        self.subagent_ids = self._subagent_ids()
+
+    def _subagent_ids(self):
+        if self.payload.get("subagents", "off") == "off":
+            return ()
+        group = self.coordinator.tasks.subagent_usage_runs(self.run["id"])
+        if (self.payload.get("subagents") == "auto" and group is None
+                and not any(t["tool_name"] == "task_delegate" for t in self.store.tool_executions(self.run["id"]))):
+            return ()  # Ordinary answer selected without a delegation.
+        if not group or not group[1] or len(group[1]) != group[0]:
+            raise CaptureStopped("Subagent usage is unavailable")
+        return tuple(group[1])
 
     def memory_fingerprint(self):
         with self.store._lock:
@@ -212,6 +224,8 @@ class TurnMemoryCapture:
         if config != self.config or _digest(self.coordinator.credentials.resolve(config["credential_ref"])) != self.jev_key_digest:
             raise CaptureStopped("Automatic memory identity changed")
         self.coordinator.providers.validate_pin(self.pin)
+        if self.subagent_ids and self._subagent_ids() != self.subagent_ids:
+            raise CaptureStopped("Subagent bindings changed")
         if self.memory_fingerprint() != self.memory_version:
             raise CaptureStopped("Memory changed during evaluation")
         with self.store._lock:
@@ -259,6 +273,11 @@ class TurnMemoryCapture:
                                    input_chars=self.config["input_chars"], known_secrets=(self.jev_key, self.deepseek_key))
 
     def receipt(self, purpose):
+        if self.subagent_ids:
+            with self.store._lock:
+                self.validate()
+                limit = self._supervised_request_limit()
+                return self.store.begin_model_request(self.run["id"], limit=limit, purpose=purpose)
         self.validate()
         used = sum((item.get("input_tokens") or 0) + (item.get("output_tokens") or 0)
                    for item in self.store.usage(self.run["id"]))
@@ -266,6 +285,26 @@ class TurnMemoryCapture:
             raise BudgetExceeded("Automatic memory token budget exhausted")
         return self.store.begin_model_request(self.run["id"], limit=self.engine.config.max_model_requests,
                                              purpose=purpose)
+
+    def _supervised_request_limit(self):
+        # Post-turn evaluation shares the original total. Keep child receipts
+        # under their own IDs and only subtract them from the parent's ceiling.
+        limit, tokens = self.engine.config.max_model_requests, 0
+        for rid in (*self.subagent_ids, self.run["id"]):
+            budget, rows = self.store.run_budget(rid), self.store.usage(rid)
+            if not budget or not rows or len(rows) != budget["model_requests"]:
+                raise BudgetExceeded("Incomplete supervised request receipts")
+            for row in rows:
+                for key in ("input_tokens", "output_tokens"):
+                    count = row.get(key)
+                    if type(count) is not int or count < 0:
+                        raise BudgetExceeded("Unknown supervised token usage")
+                    tokens += count
+            if rid != self.run["id"]:
+                limit -= budget["model_requests"]
+        if tokens >= self.engine.config.max_total_tokens:
+            raise BudgetExceeded("Supervised token budget exhausted")
+        return limit
 
     async def gate(self, state, cancel):
         receipt = self.receipt("memory_auto_gate")

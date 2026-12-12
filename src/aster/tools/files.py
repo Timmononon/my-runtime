@@ -31,18 +31,30 @@ FILE_READ_MAX_CHARS = 500_000
 def read_path(raw: str, context: ToolContext) -> Path:
     """Attachment grants are exact-file, read-only grants; they never widen write roots."""
     service = context.services.get("attachment_service")
-    if service:
+    for resolver in (service.resolve_path if service else None, context.services.get("artifact_read_resolver")):
+        if not resolver:
+            continue
         try:
-            return service.resolve_path(context.session_id, raw)
+            path = resolver(context.session_id, raw)
         except PermissionError:
-            pass
-    resolver = context.services.get("artifact_read_resolver")
-    if resolver:
-        try:
-            return resolver(context.session_id, raw)
-        except PermissionError:
-            pass
+            continue
+        policy = context.services.get("sandbox")
+        if policy is not None and policy.restricted:
+            from aster.sandbox.paths import local_path
+            return local_path(path)
+        return path
     return scoped_path(raw, context, must_exist=True)
+
+
+def _visible(path: Path, context: ToolContext) -> bool:
+    policy = context.services.get("sandbox")
+    if policy is None or not policy.restricted:
+        return True
+    try:
+        scoped_path(str(path), context, must_exist=True)
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def artifact(path: Path, context: ToolContext, mime_type="text/plain", **extra) -> dict:
@@ -88,7 +100,8 @@ class FileTool:
     def _execute(self, args, ctx):
         action = self.spec.name
         path = (read_path(args["path"], ctx) if action == "file_read" else
-                scoped_path(args.get("path", "."), ctx, must_exist=action not in {"file_write"}))
+                scoped_path(args.get("path", "."), ctx, must_exist=action != "file_write",
+                            write=action in {"file_write", "file_edit"}))
         if action == "directory_list":
             entries = []
             for child in sorted(path.iterdir(), key=lambda item: item.name.casefold()):
@@ -96,6 +109,8 @@ class FileTool:
                     return ToolResult("Cancelled", True, "cancelled")
                 if len(entries) >= args.get("limit", 1000):
                     break
+                if not _visible(child, ctx):
+                    continue
                 info = child.lstat()
                 entries.append({"name": child.name, "directory": child.is_dir(),
                                 "symlink": child.is_symlink(), "size": info.st_size})
@@ -108,7 +123,8 @@ class FileTool:
             limit = args.get("limit", 1000)
             for root, directories, filenames in os.walk(path, followlinks=False):
                 directories[:] = [name for name in sorted(directories)
-                                   if name not in {".git", ".venv", "node_modules", "__pycache__"}
+                                   if name.casefold() not in {".git", ".venv", "node_modules", "__pycache__"}
+                                   and _visible(Path(root, name), ctx)
                                    and not Path(root, name).is_symlink()
                                    and not (hasattr(Path(root, name), "is_junction") and Path(root, name).is_junction())]
                 for filename in sorted(filenames):
@@ -120,7 +136,7 @@ class FileTool:
                             or (pattern.startswith("**/") and fnmatch.fnmatch(relative, pattern[3:]))):
                         continue
                     try:
-                        scoped_path(str(target), ctx, must_exist=True)
+                        target = scoped_path(str(target), ctx, must_exist=True)
                         if action == "glob":
                             matches.append(relative)
                         elif target.stat().st_size <= args.get("max_file_bytes", 2_000_000):
@@ -198,7 +214,10 @@ class FileTool:
                             f"start_column={continuation[1]}. Full source path and SHA-256 are in metadata.]\n")
             return ToolResult(content, data=data)
         if action in {"file_write", "file_edit"}:
-            with FileLock(path.parent / f".{path.name}.aster.lock"):
+            lock = path.parent / f".{path.name}.aster.lock"
+            if ctx.services.get("sandbox") is not None and ctx.services["sandbox"].restricted:
+                scoped_path(str(lock), ctx, write=True)
+            with FileLock(lock):
                 # Atomic replacement prevents partial writes, not stale-read overwrites;
                 # verify the caller's observed version while holding the writer lock.
                 exists = path.exists()
@@ -231,6 +250,7 @@ class FileTool:
                         content = path.read_bytes().decode(encoding) + content
                 if ctx.cancel.is_set():
                     return ToolResult("Cancelled before commit", True, "cancelled")
+                scoped_path(str(path), ctx, write=True)
                 atomic_write(path, content.encode(encoding))
             return ToolResult(f"Saved {path}", data={"path": str(path), "sha256": digest(path),
                                                     "bytes": path.stat().st_size})
@@ -272,18 +292,27 @@ class FileTool:
             if self.spec.name == "archive_inspect":
                 return bounded_result(json.dumps(rows, ensure_ascii=False, indent=2), ctx,
                                       data={"members": len(rows), "bytes": total})
-            destination = scoped_path(args["destination"], ctx)
+            destination = scoped_path(args["destination"], ctx, write=True)
             if destination.exists():
                 raise ValueError("Extraction destination must not already exist")
+            # A blocked member must not leave a half-created directory tree.
+            targets = []
+            for row in rows:
+                target = destination.joinpath(*PurePosixPath(row["name"].replace("\\", "/")).parts)
+                target = scoped_path(str(target), ctx, write=True)
+                if not target.is_relative_to(destination):
+                    raise ValueError("Archive path escapes destination")
+                targets.append(target)
+            if ctx.cancel.is_set():
+                return ToolResult("Extraction cancelled", True, "cancelled", "not_executed")
             destination.mkdir(parents=True)
             try:
-                for entry, row in zip(members, rows):
+                for entry, row, target in zip(members, rows, targets):
                     if ctx.cancel.is_set():
                         return ToolResult("Extraction cancelled; partial output retained", True, "cancelled",
                                           data={"destination": str(destination)})
-                    target = destination.joinpath(*PurePosixPath(row["name"].replace("\\", "/")).parts)
-                    target = scoped_path(str(target), ctx)
-                    if not target.is_relative_to(destination.resolve()):
+                    target = scoped_path(str(target), ctx, write=True)
+                    if not target.is_relative_to(destination):
                         raise ValueError("Archive path escapes destination")
                     directory = entry.is_dir() if is_zip else entry.isdir()
                     if directory:

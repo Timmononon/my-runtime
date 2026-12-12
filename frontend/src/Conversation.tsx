@@ -3,7 +3,9 @@ import { Avatar, Button, Chip } from "@heroui/react";
 import { Icon, Star } from "./icons";
 import { Markdown, Popup } from "./ui";
 import { branchBoundaries, displayContent, groupConversation } from "./state";
-import type { MessageRecord } from "./types";
+import type { ChatMessage, MessageRecord, SubagentTurn } from "./types";
+import type { SupervisionLinks } from "./SubagentDetails";
+import { HistoricalTurn } from "./Subagents";
 import { toolErrorSummary } from "./toolErrors";
 
 declare global {
@@ -39,6 +41,14 @@ function CopyAnswer({ text, report }: { text: string; report: (error: unknown) =
   );
 }
 
+function isSubagentDelegation(message: ChatMessage) {
+  return (
+    message.metadata.subagent_delegation === true &&
+    message.tool_calls?.length === 1 &&
+    message.tool_calls[0].name === "task_delegate"
+  );
+}
+
 function AssistantAvatar() {
   return (
     <Avatar
@@ -62,6 +72,9 @@ export default function Conversation({
   busy,
   readOnly = false,
   onBranch,
+  supervision,
+  turns,
+  failedWorkerRun,
   report,
 }: {
   records: MessageRecord[];
@@ -70,6 +83,9 @@ export default function Conversation({
   busy: boolean;
   readOnly?: boolean;
   onBranch?: (index: number) => void;
+  supervision?: SupervisionLinks;
+  turns?: SubagentTurn[];
+  failedWorkerRun?: string;
   report: (error: unknown) => void;
 }) {
   const groups = groupConversation(records),
@@ -112,9 +128,13 @@ export default function Conversation({
         }
         const textRecords = group.records.filter(
           ({ record }) =>
-            record.message.role === "assistant" && record.message.content,
+            record.message.role === "assistant" &&
+            record.message.content &&
+            !isSubagentDelegation(record.message),
         );
         const finalText = textRecords.at(-1)?.record.message.content || "";
+        const unverified = !!failedWorkerRun && group.runId === failedWorkerRun &&
+          !group.records.some(({ record }) => record.message.metadata.inherited_from_session);
         return (
           <article
             className={`message thread-message assistant assistant-group ${live ? "live" : ""}`}
@@ -139,9 +159,18 @@ export default function Conversation({
                 const message = record.message;
                 if (message.role !== "assistant") return null;
                 const calls = message.tool_calls || [];
+                const delegated = isSubagentDelegation(message);
+                const historical = delegated && !message.metadata.inherited_from_session &&
+                  group.runId !== runId && turns?.find((item) =>
+                    item.run_id === group.runId && item.tool_call_id === calls[0].id);
                 return (
                   <div className="assistant-segment" key={record.id}>
-                    {message.content && <Markdown>{message.content}</Markdown>}
+                    {!delegated && message.content && (unverified ? (
+                      <details className="subagent-history">
+                        <summary>子任务未完成，查看未经核验的原始回答</summary>
+                        <Markdown>{message.content}</Markdown>
+                      </details>
+                    ) : <Markdown>{message.content}</Markdown>)}
                     {calls.length > 0 && (
                       <details className="tool-group">
                         <summary>
@@ -149,9 +178,11 @@ export default function Conversation({
                             <Icon name="bolt" size={14} />
                           </span>
                           <span>
-                            {calls.length === 1
-                              ? `使用 ${calls[0].name}`
-                              : `使用 ${calls.length} 个工具`}
+                            {delegated
+                              ? "子智能体分工"
+                              : calls.length === 1
+                                ? `使用 ${calls[0].name}`
+                                : `使用 ${calls.length} 个工具`}
                           </span>
                           <Icon name="down" size={13} />
                         </summary>
@@ -216,6 +247,9 @@ export default function Conversation({
                         </div>
                       </details>
                     )}
+                    {historical && supervision && (
+                      <HistoricalTurn turn={historical} links={supervision} />
+                    )}
                   </div>
                 );
               })}
@@ -227,7 +261,7 @@ export default function Conversation({
               )}
               {!live && (
                 <div className="message-actions">
-                  {finalText && <CopyAnswer text={finalText} report={report} />}
+                  {finalText && !unverified && <CopyAnswer text={finalText} report={report} />}
                   {!readOnly && onBranch && boundaries.has(group.boundary) && (
                     <Button
                       size="sm"

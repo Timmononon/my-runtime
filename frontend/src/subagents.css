@@ -1,0 +1,524 @@
+.chat-composer .composer-toolbar .composer-send {
+  flex-wrap: nowrap;
+  max-width: 100%;
+}
+
+.chat-composer .composer-send .model-options > .option-anchor:first-child {
+  min-width: 0;
+}
+
+.chat-composer .composer-send .model-picker {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.chat-composer .composer-send .model-options > .option-anchor:last-child {
+  flex-shrink: 0;
+}
+
+.chat-composer .subagent-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 8px;
+  border-radius: 9px;
+  background: var(--sage-light);
+  color: var(--sage);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.chat-composer .subagent-chip:hover:not(:disabled) {
+  background: #dde5ff;
+}
+
+.conversation .subagent-progress {
+  min-width: 0;
+  margin: 12px 0 18px 49px;
+  padding: 12px 15px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.subagent-progress > header,
+.subagent-progress > header button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--sage);
+}
+
+.subagent-progress > header {
+  flex-wrap: wrap;
+}
+
+.subagent-progress > header strong {
+  color: var(--ink);
+}
+
+.subagent-progress > header button {
+  margin-left: auto;
+  min-height: 30px;
+  gap: 3px;
+}
+
+.subagent-progress > header button:hover {
+  text-decoration: underline;
+}
+
+.subagent-title,
+.subagent-notice,
+.chat-composer .subagent-unavailable {
+  margin: 4px 0 10px;
+  color: var(--muted);
+}
+
+.subagent-notice,
+.chat-composer .subagent-unavailable {
+  color: #8a4b10;
+  font-size: 13px;
+}
+
+.subagent-progress > ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.subagent-progress > ul > li {
+  padding-block: 9px;
+  border-top: 1px solid var(--line);
+}
+
+.subagent-progress > ul > li:last-child {
+  padding-bottom: 0;
+}
+
+.subagent-row {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 10px;
+}
+
+.subagent-row > span,
+.subagent-progress > header > span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.subagent-row > span:first-child {
+  background: var(--paper);
+  padding: 1px 7px;
+  border-radius: 6px;
+}
+
+.subagent-row [data-state="working"] {
+  color: var(--sage);
+}
+
+.subagent-row [data-state="completed"] {
+  color: #227454;
+}
+
+.subagent-row [data-state="waiting"] {
+  color: #8a4b10;
+}
+
+.subagent-row :is([data-state="failed"], [data-state="needs_reconciliation"]) {
+  color: var(--danger);
+}
+
+.conversation .subagent-progress .pending-card {
+  margin: 10px 0 0;
+  padding: 13px;
+  box-shadow: none;
+}
+
+.subagent-assignments {
+  max-height: min(360px, 34dvh);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: var(--paper);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.subagent-assignments ol {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.subagent-assignments li {
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.subagent-assignments li strong {
+  color: var(--sage);
+}
+
+.subagent-assignments p {
+  margin: 3px 0 0;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+
+.subagent-parameters summary {
+  padding: 12px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.subagent-parameters summary code {
+  margin-left: 5px;
+}
+
+.conversation :is(.subagent-progress, [data-delegation]) .approval-arguments {
+  max-height: min(220px, 28dvh);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.subagent-progress :is(.pending-heading, .approval-tool, .pending-actions) {
+  flex-wrap: wrap;
+}
+
+.subagent-progress .pending-heading > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.subagent-chip:focus-visible,
+.subagent-progress button:focus-visible,
+.subagent-assignments:focus-visible,
+.conversation .approval-arguments:focus-visible {
+  outline: 2px solid var(--sage);
+  outline-offset: 2px;
+}
+
+@media (max-width: 720px) {
+  .conversation .subagent-progress {
+    margin-left: 0;
+    padding-inline: 11px;
+  }
+
+  .subagent-progress > header button {
+    min-height: 36px;
+  }
+}
+.subagent-session-group {
+  margin: 0 0 5px 18px;
+  padding-left: 7px;
+  border-left: 1px solid var(--line);
+  min-width: 0;
+}
+.subagent-session-group summary,
+.subagent-history > summary,
+.supervision-links summary {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.6;
+  padding-block: 4px;
+}
+.subagent-history > summary:hover,
+.supervision-links summary:hover,
+.subagent-session-group summary:hover {
+  color: var(--sage);
+}
+.conversation .subagent-history .subagent-progress {
+  margin-left: 0;
+}
+.supervision-links {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 4px;
+}
+.supervision-links > details {
+  min-width: 0;
+  margin-right: auto;
+}
+.supervision-links > details[open] {
+  flex-basis: 100%;
+}
+.supervision-links .text-button,
+.supervision-evidence .text-button {
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.supervision-links .danger-text {
+  color: var(--danger);
+}
+.supervision-evidence {
+  background: var(--paper);
+  border-radius: 9px;
+  padding: 10px 12px;
+  margin-block: 4px;
+  font-size: 12px;
+}
+.supervision-evidence dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  margin: 0;
+  gap: 5px 9px;
+}
+.supervision-evidence dt {
+  color: var(--muted);
+}
+.supervision-evidence dd {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  margin: 0;
+}
+.supervision-goal {
+  margin: 0 0 8px;
+  white-space: pre-wrap;
+  max-height: 18dvh;
+  overflow: auto;
+}
+.supervision-answer,
+.supervision-receipt {
+  margin: 9px 0 2px;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+.supervision-answer {
+  max-height: min(320px, 40dvh);
+  white-space: pre-wrap;
+  overflow: auto;
+}
+.supervision-receipt {
+  display: grid;
+  gap: 4px;
+}
+.supervision-receipt code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.supervision-dialog {
+  overflow-wrap: anywhere;
+}
+.supervision-dialog textarea {
+  resize: vertical;
+  min-height: 70px;
+}
+.supervision-dialog [role="alert"],
+.supervision-evidence [role="alert"] {
+  color: var(--danger);
+}
+.supervision-dialog .field {
+  min-width: 0;
+  margin-block: 10px;
+}
+.supervision-dialog .field :is(textarea, input, select),
+.subagent-profile-form .field :is(textarea, input, select) {
+  min-width: 0;
+  max-width: 100%;
+}
+.subagent-profiles {
+  padding: 18px;
+  overflow-y: auto;
+  max-height: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.subagent-profiles .settings-section-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.subagent-profiles .settings-section-heading h3 {
+  font-size: 17px;
+  font-weight: 600;
+  margin: 0;
+}
+.subagent-profiles [role="status"] {
+  color: var(--sage);
+  font-size: 13px;
+}
+.subagent-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 15px;
+  padding-block: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.subagent-profile-row > :last-child {
+  flex: none;
+}
+.subagent-profile-row small,
+.subagent-profile-row p,
+.supervision-settings label small {
+  display: block;
+  margin: 3px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.subagent-profile-form,
+.supervision-assignment-form {
+  min-width: 0;
+  padding: 13px 15px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  margin: 12px 0;
+}
+.supervision-settings > details,
+.supervision-settings > label {
+  padding-block: 11px;
+  border-top: 1px solid var(--line);
+}
+.supervision-settings label,
+.supervision-file {
+  display: flex;
+  gap: 10px;
+  align-items: start;
+  font-size: 14px;
+  cursor: pointer;
+}
+.supervision-settings label input,
+.supervision-file input {
+  margin-top: 4px;
+  accent-color: var(--sage);
+}
+.supervision-settings summary,
+.supervision-assignment-form summary {
+  cursor: pointer;
+  font-size: 14px;
+  color: var(--ink);
+}
+.supervision-settings details label,
+.supervision-file {
+  padding: 8px 3px;
+}
+.supervision-share {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.supervision-share .supervision-file {
+  flex: 1 1 210px;
+  min-width: 0;
+}
+.supervision-file code {
+  display: block;
+  color: var(--muted);
+  user-select: all;
+  font-size: 11px;
+  margin-top: 2px;
+}
+.supervision-settings details[open] summary,
+.supervision-assignment-form details[open] summary {
+  margin-bottom: 7px;
+}
+.supervision-dialog .modal-actions,
+.pending-card[data-delegation] .pending-actions,
+.subagent-profiles .modal-actions {
+  flex-wrap: wrap;
+}
+.supervision-dialog .modal-actions,
+.subagent-profiles .modal-actions {
+  gap: 10px;
+}
+.supervision-dialog .subagent-assignments {
+  max-height: 48dvh;
+}
+.modal.supervision-edit {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.supervision-edit > .modal-heading,
+.supervision-edit > .modal-actions {
+  flex: none;
+  margin: 0;
+}
+.supervision-edit > .sandbox-approval {
+  flex: none;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.supervision-edit > .modal-actions {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.supervision-edit-fields {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 3px 7px 14px 3px;
+  margin: 10px -3px 0;
+  scroll-padding: 12px;
+}
+.supervision-edit > [role="alert"] {
+  margin: 8px 0;
+  font-size: 13px;
+  max-height: 14dvh;
+  overflow: auto;
+}
+.supervision-edit .approval-arguments {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-composer .subagent-chip > button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  gap: 4px;
+}
+.subagent-chip > button span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  max-width: 132px;
+}
+.chat-composer .composer-tools .subagent-chip {
+  padding-block: 2px;
+  gap: 3px;
+}
+.subagent-chip button:focus-visible {
+  outline: 2px solid var(--sage);
+  outline-offset: 2px;
+}
+.subagent-progress .supervision-links details[open] {
+  width: 100%;
+}
+.subagent-progress .supervision-evidence blockquote {
+  border-left: 2px solid var(--line);
+  margin: 4px 0 0;
+  padding-left: 8px;
+  white-space: pre-wrap;
+}
+@media (max-width: 560px) {
+  .supervision-dialog .form-row,
+  .subagent-profile-form .form-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .subagent-chip > button span {
+    max-width: 110px;
+  }
+}

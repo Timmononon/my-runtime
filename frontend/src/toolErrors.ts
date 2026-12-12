@@ -21,6 +21,11 @@ export function toolErrorSummary(
     };
   if (!metadata.is_error) return null;
   const category = metadata.error_category;
+  if (category === "sandbox" && metadata.outcome === "not_executed")
+    return {
+      title: "沙箱未能启动命令",
+      detail: "命令未执行。请在设置的工具权限中查看沙箱状态，并核对工作目录和命令权限。",
+    };
   const content = message.content;
   const data = metadata.data;
   const reason =

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { Fragment, useRef, useState } from "react";
 import { Icon } from "./icons";
 import { Popup, Spinner } from "./ui";
 import type { Session } from "./types";
@@ -18,6 +18,7 @@ export function WorkspaceSessionRows({
   selected,
   pending,
   selectedBlocked,
+  searching = false,
   onOpen,
   onAction,
 }: {
@@ -25,10 +26,23 @@ export function WorkspaceSessionRows({
   selected: string | null;
   pending: string | null;
   selectedBlocked: boolean;
+  searching?: boolean;
   onOpen: (id: string) => void;
   onAction: (session: Session, action: SessionAction) => void;
 }) {
-  return sessions.map((session) => (
+  // A parent may be on another page, archived, deleted or filtered by search.
+  // In each case its children remain accessible in their own right.
+  const visible = new Set(sessions.map((session) => session.id));
+  const children = new Map<string, Session[]>();
+  const roots = sessions.filter((session) => {
+    const parent = session.local_task?.source_session_id;
+    if (!session.local_task?.subagent_mode || !parent || !visible.has(parent))
+      return true;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent)!.push(session);
+    return false;
+  });
+  const row = (session: Session) => (
     <div
       key={session.id}
       className={`recent-row ${selected === session.id ? "selected" : ""}`}
@@ -39,10 +53,14 @@ export function WorkspaceSessionRows({
         title={session.title || session.cwd}
       >
         <Icon
-          name={session.lineage?.kind === "side_chat" ? "panel" : "chat"}
+          name={session.local_task?.subagent_mode ? "branch" :
+            session.lineage?.kind === "side_chat" ? "panel" : "chat"}
           size={14}
         />
-        <span>{session.title || "新对话"}</span>
+        <span>
+          {session.local_task?.retired ? "已退役 · " : ""}
+          {session.title || "新对话"}
+        </span>
       </button>
       <SessionActions
         session={session}
@@ -57,7 +75,24 @@ export function WorkspaceSessionRows({
         compact
       />
     </div>
-  ));
+  );
+  return roots.map((session) => {
+    const items = children.get(session.id);
+    return (
+      <Fragment key={session.id}>
+        {row(session)}
+        {items && (
+          <details
+            className="subagent-session-group"
+            open={searching || items.some((item) => item.id === selected) || undefined}
+          >
+            <summary>子智能体 · {items.length}</summary>
+            {items.map(row)}
+          </details>
+        )}
+      </Fragment>
+    );
+  });
 }
 
 export function SessionActions({

@@ -1,6 +1,9 @@
 # Digest-pinned skill assets must retain their recorded bytes on every checkout.
 src/aster/packages/bundled/** -text
 src/aster/web/static/** -text
+# Vite removes a script line from this template. Keep its input stable across Windows and Linux.
+frontend/index.html text eol=lf
+src/aster/sandbox/vendor/** -text
 
 # Original/adapted BFCL sources and frozen evaluation identities are byte-pinned.
 # Preserve split manifests and dependency locks without newline conversion.

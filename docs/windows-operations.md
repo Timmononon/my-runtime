@@ -2,11 +2,17 @@
 
 ## 安装和首次使用
 
-1. 从 [Releases](https://github.com/Timmononon/my-runtime/releases) 下载适用于 Windows x64 的 `Aster-Setup-0.1.22-win-x64.exe`，双击后按向导为当前用户安装。
+1. 从 [Releases](https://github.com/Timmononon/my-runtime/releases) 下载适用于 Windows x64 的 `Aster-Setup-0.1.23-win-x64.exe`，双击后按向导为当前用户安装。
 2. 从开始菜单打开 **Aster**。首次打开会自动登录本机工作台。点击首页「配置模型密钥」，选择 DeepSeek 或自己的兼容提供商，输入 API Key 并保存。
 3. 关闭窗口可以让后台继续工作。若要同时停服，选择菜单「Aster → 退出并停止后台」。
 
 默认安装位置是 `%LOCALAPPDATA%\Programs\Aster`，个人配置和对话默认保存在 `%USERPROFILE%\.aster`。再次运行安装包可以覆盖安装。通过 Windows「设置 → 应用 → 已安装的应用」卸载后，个人数据仍可供下次安装使用。
+
+## 升级后的权限
+
+安装前在 Aster 菜单选择「退出并停止后台」。升级后从「我的工作空间 → 设置 → 工具权限」查看[命令沙箱](windows-sandbox.md)及本机可用性。旧配置没有沙箱字段时，普通命令默认可在工作区写入，禁止联网。受限命令依赖支持进程隔离的 Windows 11 x64。系统条件不足时会停止受限操作，不会自动使用宿主权限。
+
+[子智能体](subagents.md)默认关闭。每次发送前可以单独选择模式与沙箱上限。即使全局允许完全访问，子任务仍不能使用宿主权限运行命令。
 
 ## 可选工具
 

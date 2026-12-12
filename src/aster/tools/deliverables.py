@@ -4,6 +4,7 @@ import json
 import mimetypes
 import os
 import re
+import secrets
 import stat
 import uuid
 from pathlib import Path
@@ -11,7 +12,7 @@ from pathlib import Path
 from jsonschema import validate
 
 from aster.domain import ToolResult, ToolSpec
-from aster.platform.filesystem import atomic_write, digest, scoped_path
+from aster.platform.filesystem import atomic_write, digest, scoped_path, windows_path_overflow
 from aster.service.previews import PREVIEW_EXTENSIONS
 from aster.tools.files import TEXT, artifact, failure, schema
 
@@ -43,8 +44,15 @@ class DeliverableTool:
             if not source.is_file() or source.stat().st_size > 25 * 1024 * 1024:
                 raise ValueError("Deliverable must be a regular file of at most 25 MiB")
             directory = context.artifact_dir / ("deliverable-" + uuid.uuid4().hex)
+            # Preserve the user's filename, the run directory and the normal
+            # layout where it fits. Win32 directory creation also needs 12 spare units.
+            if windows_path_overflow(directory / source.name) or windows_path_overflow(directory, reserve=12):
+                directory = context.artifact_dir / ("d-" + secrets.token_urlsafe(12))
+                if windows_path_overflow(directory / source.name) or windows_path_overflow(directory, reserve=12):
+                    raise ValueError("Windows deliverable path is too long. Shorten the filename or Runtime directory.")
             target = directory / source.name
             before = digest(source)
+            directory.mkdir(parents=True, exist_ok=False)
             atomic_write(target, source.read_bytes())
             # Verify both sides against the pre-copy identity before accepting the deliverable.
             # A source changed during copying cannot be treated as the verified original.

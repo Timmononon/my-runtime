@@ -58,6 +58,7 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._live_dispatches: set[str] = set()
+        self._share_waiters: set[str] = set()
         self.connection = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=10)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA journal_mode=WAL")
@@ -118,6 +119,8 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
               arguments_hash TEXT NOT NULL, risk TEXT NOT NULL, replay_safe INTEGER NOT NULL,
               state TEXT NOT NULL, result_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,
               UNIQUE(run_id,tool_call_id));
+            CREATE INDEX IF NOT EXISTS tool_effect_session ON tool_executions(session_id,state)
+              WHERE state='outcome_unknown' OR (state='dispatching' AND risk<>'read');
             CREATE TABLE IF NOT EXISTS checkpoints(
               session_id TEXT PRIMARY KEY REFERENCES sessions(id), run_id TEXT NOT NULL,
               archive_through INTEGER NOT NULL, messages_json TEXT NOT NULL,
@@ -135,6 +138,7 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
             CREATE TABLE IF NOT EXISTS usage(
               id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL,
               usage_json TEXT NOT NULL, created_at REAL NOT NULL);
+            CREATE INDEX IF NOT EXISTS usage_by_run ON usage(run_id,id);
             CREATE TABLE IF NOT EXISTS run_requests(
               run_id TEXT PRIMARY KEY REFERENCES runs(id), payload_json TEXT NOT NULL,
               created_at REAL NOT NULL);
@@ -271,6 +275,9 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
                 if existing:
                     return self.get_run(existing[0]), False
             self._require_session_writable(db, session_id)
+            tasks = getattr(self, "_task_service", None)
+            if tasks is not None and tasks.subagent_effects_pending([session_id, *self.session_ancestors(session_id)]):
+                raise ReconciliationRequired("A supervised subagent has unresolved tool outcomes")
             if db.execute("SELECT 1 FROM tool_executions WHERE session_id=? AND "
                           "(state='outcome_unknown' OR (state='dispatching' AND risk<>'read' AND ?<>'queued')) LIMIT 1",
                           (session_id, initial_status)).fetchone():
@@ -465,6 +472,9 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
         query = (f"SELECT id, state FROM tool_executions WHERE session_id IN ({marks}) AND "
                  "(state='outcome_unknown' OR (state='dispatching' AND risk<>'read'))")
         with self._lock:
+            tasks = getattr(self, "_task_service", None)
+            if tasks is not None and tasks.subagent_effects_pending(sessions):
+                return True
             if include_live_dispatches or not self._live_dispatches:
                 return self.connection.execute(query + " LIMIT 1", sessions).fetchone() is not None
             return any(row["state"] == "outcome_unknown" or row["id"] not in self._live_dispatches
@@ -578,6 +588,8 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
                 state, decision = "expired", None
             db.execute("UPDATE pending_requests SET state=?,decision_json=?,updated_at=? WHERE id=?",
                        (state, dumps(decision), time.time(), request_id))
+            if row["kind"] == "approval" and isinstance(decision, dict) and "subagent_plan" in decision:
+                decision = {name: decision.get(name) for name in ("approved", "original_hash", "arguments_hash")}
             self._event(db, row["session_id"], row["run_id"], f"{row['kind']}.resolved",
                         {"request_id": request_id, "state": state, "decision": decision})
             return state == "resolved"
@@ -603,7 +615,11 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
     def start_budget(self, run_id: str, deadline_seconds: float) -> dict:
         now = time.time()
         with self.transaction() as db:
-            db.execute("INSERT OR IGNORE INTO run_budgets(run_id,started_at,deadline_at) VALUES(?,?,?)", (run_id, now, now + deadline_seconds))
+            end = now + deadline_seconds
+            if getattr(self, "_task_service", None) is not None:
+                from aster.state.subagent_budget import deadline
+                end = deadline(db, run_id, end)
+            db.execute("INSERT OR IGNORE INTO run_budgets(run_id,started_at,deadline_at) VALUES(?,?,?)", (run_id, now, end))
         return self.run_budget(run_id)
 
     def run_budget(self, run_id: str) -> dict | None:
@@ -621,6 +637,9 @@ class Store(SessionExtensions, SessionLifecycle, CompactionPersistence):
             raise DeadlineExceeded("The original run deadline has expired")
         if row[field] + amount > limit:
             raise BudgetExceeded(f"Cumulative {field} budget exhausted")
+        if getattr(self, "_task_service", None) is not None:
+            from aster.state.subagent_budget import check_reservation
+            check_reservation(db, run_id, field, amount, self._share_waiters)
         db.execute(f"UPDATE run_budgets SET {field}={field}+? WHERE run_id=?", (amount, run_id))
         return row[field] + amount
 

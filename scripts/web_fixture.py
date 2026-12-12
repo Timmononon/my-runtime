@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import secrets
 import socket
 import tempfile
@@ -22,7 +23,7 @@ import uvicorn
 import yaml
 
 from aster.api import create_app
-from aster.domain import ModelTurn, ToolCall, Usage
+from aster.domain import ModelTurn, ToolCall, ToolResult, ToolSpec, Usage
 from aster.engine import FakeModel
 from aster.maintenance import resolve_artifact
 from aster.providers.deepseek import ProviderError, encode_messages
@@ -48,6 +49,15 @@ class MemoryCredentials:
         raise ValueError("Offline workbench fixture has no provider credentials")
 
 
+class UnknownUpdateFixture:
+    """Enabled only in a disposable workspace with an explicit QA fault marker."""
+
+    spec = ToolSpec("qa_uncertain_update", "Offline acknowledgement fault", {"type": "object"}, risk="write")
+
+    async def execute(self, arguments, context):
+        return ToolResult("Missing acknowledgement", True, "interrupted", "unknown")
+
+
 class WorkbenchFixtureModel:
     """Explicit Chinese test commands produce deterministic, real tool workflows."""
 
@@ -60,6 +70,114 @@ class WorkbenchFixtureModel:
         self.delegate = None
         self.cancel = None
         self.reconnect = False
+
+    def subagent_plan(self, prompt):
+        """Exercise real reader or writer tools before accepting the parent's evidence."""
+        assignment = self.settings.get("_local_task") or {}
+        if assignment.get("subagent_mode") == "work" and prompt == "检查受限写入":
+            # A deliberately overconfident answer must remain in raw history
+            # only when the real file tool was blocked by policy or the owner.
+            return [ModelTurn(tool_calls=[ToolCall("discover", "tool_search", {"query": "select:file_write"})]),
+                    ModelTurn(tool_calls=[ToolCall("probe", "file_write", {
+                        "path": "scope-probe.txt", "content": "fixture"})]),
+                    ModelTurn("误报样例：已成功写入 scope-probe.txt。")]
+        if not assignment and prompt == "测试子任务的写入限制":
+            def denied(items, tools):
+                assert not tools
+                result = next(item for item in reversed(items) if item.tool_call_id == "scope-check")
+                evidence = json.loads(result.content)
+                worker, = evidence["workers"]
+                assert worker["state"] == "failed" and not worker["answer"]
+                assert "误报样例" not in result.content
+                return ModelTurn("写入未完成，未确认生成文件。")
+
+            return [ModelTurn(tool_calls=[ToolCall("scope-check", "task_delegate", {
+                "title": "检查受限操作", "goal": "检查沙箱范围",
+                "workers": [{"title": "核验范围", "goal": "检查受限写入", "role": "worker"}]})]), denied]
+        if assignment.get("subagent_mode") == "work" and prompt == "离线回执故障":
+            return [ModelTurn(tool_calls=[ToolCall("fault", "qa_uncertain_update", {})])]
+        if not assignment and prompt == "测试 Project K 未知更新":
+            return [ModelTurn(tool_calls=[ToolCall("dispatch-fault", "task_delegate", {
+                "title": "回执检查", "goal": "检查更新结果",
+                "workers": [{"title": "核验更新", "goal": "离线回执故障", "role": "worker"}]})])]
+        if assignment.get("is_verifier") and prompt.startswith("Independently check"):
+            reports = json.loads(prompt.split("\n", 1)[1])
+            assert all(report["state"] == "completed" for report in reports)
+            assert any("B.txt 记录的是 14 小时" in report["answer"] for report in reports)
+            return [ModelTurn("独立核查了第二份交付记录。")]
+        check = prompt.split("\n", 1)[0]
+        if assignment.get("subagent_mode") in {"review", "auto"} and check in {"核查 A.txt", "核查 B.txt"}:
+            name = check.split()[-1]
+            if "Historical observations only" in prompt:
+                assert name == "A.txt" and "A.txt 记录的是 11 小时" in prompt and "B.txt 记录的是" not in prompt
+            path = Path(assignment["source_cwd"]) / name
+
+            async def extract(items, _tools):
+                observation = next(item for item in reversed(items) if item.role == "tool")
+                assert not observation.metadata.get("is_error")
+                hours = re.search(r"Project K: (\d+) hours", observation.content)
+                assert hours
+                await asyncio.sleep(0.6)  # Keep a real, observable overlap in the UI fixture.
+                return ModelTurn(f"{name} 记录的是 {hours[1]} 小时。")
+
+            return [ModelTurn(tool_calls=[ToolCall("read-record", "file_read", {"path": str(path)})]), extract]
+
+        if assignment.get("subagent_mode") == "work" and prompt == "写入核验备注":
+            def written(items, _tools):
+                result = next(item for item in reversed(items) if item.role == "tool")
+                return ModelTurn("备注写入未获批准。" if result.metadata.get("is_error") else "已写入核验备注。")
+
+            return [ModelTurn(tool_calls=[ToolCall("find-write", "tool_search", {"query": "select:file_write"})]),
+                    ModelTurn(tool_calls=[ToolCall("write-note", "file_write", {
+                        "path": "checked.txt", "content": "Project K\n" + "请核对交付时间。\n" * 35})]), written]
+
+        followup = check == "补查 Project K 的首份交付记录"
+        if not assignment and followup:
+            assert "A.txt 记录的是 11 小时" in prompt and "B.txt 记录的是" not in prompt
+        report = prompt == "为 Project K 生成验收报告"
+        if assignment or not (followup or report or check in {"核对 Project K 的两份交付时间", "为 Project K 写入备注并确认语言"}):
+            return None
+        review = "交付时间" in prompt or followup
+        workers = ([{"title": f"记录 {letter}", "goal": f"核查 {letter}.txt", "role": "reader"}
+                    for letter in "AB"] if review else [
+                        {"title": "交付记录", "goal": "写入核验备注", "role": "worker"},
+                        {"title": "语言确认", "goal": "测试提问", "role": "worker"}])
+        if followup:
+            workers = workers[:1]
+        if report:
+            workers = [{"title": "工作台报告", "goal": "测试审批", "role": "worker"}]
+        call_id = "delegate-" + uuid.uuid4().hex
+
+        def combine(items, tools):
+            assert not tools
+            result = next(item for item in reversed(items) if item.role == "tool" and item.tool_call_id == call_id)
+            evidence = json.loads(result.content)
+            assert evidence["source"] == "subagent_results"
+            assert len([w for w in evidence["workers"] if not w["is_verifier"]]) == len(workers)
+            if evidence["state"] != "completed":
+                return ModelTurn("部分子任务未完成，无法确认交付。")
+            answers = []
+            for worker in evidence["workers"]:
+                assert worker["state"] == "completed" and worker["answer"]
+                if worker["is_verifier"]:
+                    assert worker["role"] == "reader" and "独立核查了第二份" in worker["answer"]
+                elif review:
+                    name = Path(worker["file_reads"][0]["path"]).name
+                    assert worker["answer"].startswith(name)
+                answers.append(worker["answer"])
+            if followup:
+                return ModelTurn("本轮只补查了一份交付记录。" + answers[0])
+            if report:
+                assert "报告已生成" in answers[0]
+                return ModelTurn("已生成核验报告。")
+            if review:
+                assert len(set(re.findall(r"(\d+) 小时", "".join(answers)))) == 2
+                return ModelTurn("".join(answers) + "两份交付记录存在冲突，需要核实。")
+            assert any("已写入核验备注" in text for text in answers) and any("中文" in text for text in answers)
+            return ModelTurn("".join(answers))
+
+        return [ModelTurn(tool_calls=[ToolCall(call_id, "task_delegate", {
+            "title": "交付时间核查" if review else "记录交付备注", "goal": check, "workers": workers})]), combine]
 
     def plan(self, messages):
         user = next(message for message in reversed(messages) if message.role == "user")
@@ -83,6 +201,9 @@ class WorkbenchFixtureModel:
                     ModelTurn("离线验收：已执行所选技能的权限检查。")]
         if "测试提问" in prompt:
             def answered(items, _tools):
+                if self.settings.get("_local_task", {}).get("subagent_mode") == "work" and any(
+                        item.role == "user" and "请改为采用中文。" in item.content for item in items):
+                    return ModelTurn("根据本项补充改用中文。")
                 value = next(item for item in reversed(items) if item.role == "tool")
                 # The live model projection carries structured fields in a text
                 # prefix, not a second private metadata.data copy.
@@ -140,7 +261,13 @@ class WorkbenchFixtureModel:
                 raise asyncio.CancelledError
             return ModelTurn("Goal: offline context fixture.\nConstraints: preserve archive.\nCompleted evidence: consult original records.\nOpen work: continue.\nReferences: original session history.")
         if self.delegate is None:
-            self.delegate = FakeModel(self.plan(messages))
+            user_text = next(item.content for item in reversed(messages) if item.role == "user")
+            scenario = None
+            tool_names = [tool.name for tool in tools]
+            if (self.settings.get("_local_task", {}).get("subagent_mode") or tool_names == ["task_delegate"]
+                    or "task_delegate" in tool_names and user_text.startswith("核对 Project K 的两份交付时间")):
+                scenario = self.subagent_plan(user_text)
+            self.delegate = FakeModel(scenario or self.plan(messages))
             if "测试取消" in next(item.content for item in reversed(messages) if item.role == "user") and emit:
                 await emit("model.text.delta", {"text": "离线验收：任务正在等待，可随时停止。"})
 
@@ -174,6 +301,7 @@ async def serve_fixture(ready_file: Path, stop_file: Path, *, port=0, lifetime=9
         (skill / "SKILL.md").write_text("---\nname: qa-selected-skill\ndescription: 离线验收的只读工作流\nallowed-tools: [file_read]\n---\nQA_SELECTED_SKILL_INSTRUCTION\n", encoding="utf-8")
         token = secrets.token_urlsafe(36)
         coordinator = RunCoordinator(data, model_factory=lambda settings: WorkbenchFixtureModel(data, settings),
+                                     extra_tools_factory=lambda: [UnknownUpdateFixture()] if (workspace / ".qa-unknown").exists() else [],
                                      credentials=MemoryCredentials(), browser_enabled=os.environ.get("ASTER_WEB_AUDIT_BROWSER_ENABLED")=="1")
 
         catalog_fault_used = False

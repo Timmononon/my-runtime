@@ -27,6 +27,15 @@ from aster.memory.service import MemoryService
 from aster.policy import ApprovalBroker, PermissionDecision, PermissionPolicy, QuestionBroker
 from aster.providers.deepseek import DeepSeekResponsesClient
 from aster.providers.profiles import ProviderProfiles
+from aster.sandbox.policy import (
+    COMMANDS,
+    WORKSPACE_WRITES,
+    SandboxPolicy,
+    cap_sandbox,
+    narrow_sandbox,
+    runtime_worker_path,
+)
+from aster.service.subagents import CapacityLease, SubagentRun, delegation_prompt, settle_interrupted_parents
 from aster.state import SessionBusy, StateError, Store
 from aster.state.store import ACTIVE, TERMINAL, dumps, identifier
 from aster.tools.factory import ToolFactory
@@ -37,6 +46,27 @@ from aster.tools.registry import Registry
 
 class ConfigurationError(RuntimeError):
     pass
+
+
+def _check_host_extensions(settings, trusted, agent):
+    """Host executables are independent of the command sandbox.
+
+    Preserve operator-managed per-Agent MCP registrations. A project or run
+    can remove optional servers, never introduce one, replace a required
+    server or edit the host Hook chain.
+    """
+    if settings.get("hooks", []) != trusted.get("hooks", []):
+        raise ConfigurationError("Executable Hooks must match trusted global settings")
+    global_servers = trusted.get("mcp_servers", [])
+    agent_servers = agent.get("mcp_servers", global_servers)
+    selected = settings.get("mcp_servers", [])
+    if any(not isinstance(rows, list) or any(not isinstance(server, dict) for server in rows)
+           for rows in (global_servers, agent_servers, selected)):
+        raise ConfigurationError("Invalid host MCP server configuration")
+    if (any(server not in agent_servers for server in selected)
+            or any(server.get("required") and server not in selected
+                   for server in [*global_servers, *agent_servers])):
+        raise ConfigurationError("Host MCP servers must retain their trusted configuration")
 
 
 class _ReviewedGithubPublishPolicy(PermissionPolicy):
@@ -137,15 +167,25 @@ class RunCoordinator:
         except CredentialError:
             return False
 
+    def prepare_foreground_supervision(self):
+        """Called only under the CLI's exclusive lease, with no background schedulers."""
+        settle_interrupted_parents(self)
+        self.tasks._settle_interrupted_subagents()
+
     async def start(self):
         if self._started:
             return
         self._started = True
         from aster.service.auto_memory import settle_interrupted_capture_evaluations
         settle_interrupted_capture_evaluations(self.store)
+        settle_interrupted_parents(self)
         # Interrupted active runs require manual recovery. Queued requests never
         # entered the model/tool boundary and are safe to resume admission.
         for run in reversed(self.store.list_runs(statuses=("queued",))):
+            if (self.tasks.worker_binding(run["session_id"]) or {}).get("subagent_mode"):
+                # The original parent no longer supervises this batch. TaskService
+                # settles abandoned assignments without executing them again.
+                continue
             self._ensure_worker(run["session_id"])
         recovery = read_yaml(self.data_dir / "config.yaml").get("recovery", {})
         if recovery.get("enabled") is True:
@@ -172,6 +212,15 @@ class RunCoordinator:
             if any(item["state"] in {"dispatching", "outcome_unknown"} and item["risk"] != "read"
                    for item in self.store.tool_executions(run["id"])):
                 self.store.emit_event(run["session_id"], run["id"], "recovery.skipped", {"reason": "uncertain_effect"})
+                continue
+            try:
+                payload = self.store.run_request(run["id"])
+            except KeyError:
+                self.store.emit_event(run["session_id"], run["id"], "recovery.skipped", {"reason": "missing_request"})
+                continue
+            if (payload.get("subagents", "off") != "off"
+                    or (self.tasks.worker_binding(run["session_id"]) or {}).get("subagent_mode")):
+                self.store.emit_event(run["session_id"], run["id"], "recovery.skipped", {"reason": "attended_subagents"})
                 continue
             try:
                 await self.recover(run["id"], unattended=True, recovery_limits=(max_age, max_attempts), check_current_config=True)
@@ -286,6 +335,8 @@ class RunCoordinator:
 
     def branch(self, session_id, *, message_index=None, agent_id=None, side_chat=False, title=None):
         source = self.store.get_session(session_id)
+        if (self.tasks.worker_binding(session_id) or {}).get("subagent_mode"):
+            raise StateError("Branch the supervising conversation instead of its restricted subagent")
         # Validate the destination identity/config independently; no execution
         # permission, active tool intent or pending approval is copied.
         load_config(self.data_dir, agent_id=agent_id or source["agent_id"], project_id=source["project_id"], cwd=Path(source["cwd"]))
@@ -306,26 +357,47 @@ class RunCoordinator:
                      unattended=False, overrides: dict | None = None, command: str | None = None,
                      command_args: dict | None = None, attachments: list[str] | None = None,
                      provider_id=_UNSET, model=_UNSET, reasoning_effort=_UNSET, selected_skill=_UNSET,
-                     execution_snapshot: dict | None = None) -> dict:
+                     execution_snapshot: dict | None = None, subagents: str = "off",
+                     sandbox_mode: str | None = None, subagent_options: dict | None = None) -> dict:
         if self._closed:
             raise StateError("Runtime is shutting down")
         session = self.store.get_session(session_id)
-        if overrides and "_local_task" in overrides:
-            raise ValueError("Task bindings are owned by Runtime")
+        if overrides and {"_local_task", "subagents", "subagent_mode", "subagent_options", "sandbox_mode"}.intersection(overrides):
+            raise ValueError("Task bindings and sandbox bindings are owned by Runtime")
         task_binding = self.tasks.worker_binding(session_id)
+        if sandbox_mode is not None:
+            if sandbox_mode not in ("read-only", "workspace-write"):
+                raise ValueError("sandbox_mode must be read-only or workspace-write")
+            if execution_snapshot is not None or task_binding:
+                raise ValueError("A captured execution cannot replace its sandbox binding")
+        if subagents not in ("off", "review", "work", "auto"):
+            raise ValueError("Subagents must be off, review, work or auto")
+        if subagent_options is not None and (subagents == "off" or not isinstance(subagent_options, dict)):
+            raise ValueError("Subagent options require a supervised turn")
+        if subagents != "off" and (unattended or execution_snapshot is not None or task_binding or overrides
+                                    or (self.store.lineage(session_id) or {}).get("kind") == "side_chat"):
+            raise ValueError("Subagents require an attended conversation without execution overrides")
         if task_binding and execution_snapshot is None:
             raise StateError("Use the task input controls to continue a Worker conversation")
         snapshot_binding = (execution_snapshot or {}).get("snapshot", {}).get("_local_task")
         if bool(task_binding) != bool(snapshot_binding):
             raise StateError("Task execution binding does not match its owned Worker session")
         if task_binding and any(snapshot_binding.get(key) != task_binding.get(key)
-                                for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role")):
+                                for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role",
+                                            "subagent_mode", "runtime_worker")):
             raise StateError("Task execution binding changed before submission")
         if task_binding:
             self.tasks.worker_guard(session_id)
         if request_id:
             existing = next((run for run in self.store.list_runs(session_id) if run["request_id"] == request_id), None)
             if existing:
+                saved = self.store.run_request(existing["id"])
+                if (saved.get("sandbox_mode") != sandbox_mode or saved.get("subagents", "off") != subagents
+                        or saved.get("requested_subagent_options", {}) != (subagent_options or {})):
+                    raise StateError("The request ID belongs to a different sandbox or delegation scope")
+                if ((subagents != "off" or sandbox_mode is not None) and existing["status"] == "queued"
+                        and saved.get("subagents", "off") == subagents):
+                    self._ensure_worker(session_id)
                 return existing
         if len(self.store.list_runs(session_id, statuses=("queued",))) >= self.max_queue_per_session:
             raise SessionBusy("This session's configured queue limit has been reached")
@@ -383,6 +455,10 @@ class RunCoordinator:
             system = self._with_session_notes(system, settings, session_id) + workflow
         if not self.model_factory and not self.providers.get(selection["provider_id"])["configured"]:
             raise ConfigurationError("Selected provider has no configured API key; configure it in Provider settings")
+        settings["sandbox"] = cap_sandbox(settings.get("sandbox", {}), unattended=unattended,
+                                          role=task_binding and task_binding["role"])
+        if sandbox_mode is not None:
+            settings["sandbox"] = narrow_sandbox(settings["sandbox"], {"mode": sandbox_mode, "network_access": False})
         config = self._run_config(settings)
         payload = {"text": text, "unattended": bool(unattended), "snapshot": settings,
                    "version": captured["version"], "instructions": captured["instructions"],
@@ -390,6 +466,15 @@ class RunCoordinator:
                    "selection": selection, "selected_skill_snapshot": selected_snapshot}
         if execution_snapshot is not None:
             payload["automation_selection_mode"] = captured.get("selection_mode", "fixed")
+        if sandbox_mode is not None:
+            payload["sandbox_mode"] = sandbox_mode
+        if subagents != "off":
+            payload["subagents"] = subagents
+            options = self.tasks.capture_subagent_options(
+                session_id, subagents, subagent_options or {}, selection, settings, user_message)
+            payload["subagent_options"] = options
+            payload["requested_subagent_options"] = subagent_options or {}
+            system += delegation_prompt(subagents, options, sandbox=settings["sandbox"])
         # Persist this run's selection before updating the session defaults;
         # later UI changes must not rewrite the queued request snapshot.
         run, _ = self.store.create_run(session_id, system=system, config=to_dict(config),
@@ -403,6 +488,8 @@ class RunCoordinator:
         # Project/Agent files and run overrides cannot manufacture task authority.
         settings.pop("_local_task", None)
         global_settings = read_yaml(self.data_dir / "config.yaml")
+        _check_host_extensions(settings, global_settings,
+                               read_yaml(self.data_dir / "agents" / snapshot.agent_id / "config.yaml"))
         settings["_trusted_base_url"] = global_settings.get("base_url", "https://api.deepseek.com")
         # Model loading authority is owned by operator settings, never project
         # overlays or model-supplied arguments. Keep the selected backend fixed.
@@ -413,6 +500,59 @@ class RunCoordinator:
             raise ConfigurationError("Agent/project allowed_roots may only narrow the trusted workspace roots")
         settings["allowed_roots"] = [str(root) for root in proposed_roots]
         return settings
+
+    def _sandbox_for_run(self, settings, payload, binding, session, run_id):
+        """Bind a command policy and a revocation check for admission and process launch."""
+        role = binding and binding["role"]
+        captured = cap_sandbox(settings.get("sandbox", {}), unattended=payload["unattended"], role=role)
+        roots = tuple(Path(root) for root in settings.get("allowed_roots", [settings["cwd"]]))
+        worker_dir = Path(session["cwd"]) if binding else None
+        scope_cwd = Path(binding["source_cwd"] if binding else session["cwd"])
+        runtime_worker = bool(binding and binding.get("runtime_worker"))
+        if runtime_worker:
+            # An isolated read-only cwd carries no workspace authority. Its
+            # identity must match this assignment even beside a valid sibling.
+            owned = runtime_worker_path(self.data_dir, binding["ticket_id"], binding["worker_id"])
+            if (not binding.get("subagent_mode") or not settings.get("allowed_roots")
+                    or owned != worker_dir or owned != Path(settings["cwd"]) or owned.resolve() != owned):
+                raise StateError("The read-only Worker directory does not match this assignment")
+        policy = SandboxPolicy(**captured, data_dir=self.data_dir, roots=roots,
+                               worker_dir=worker_dir, workspace=scope_cwd, runtime_worker=runtime_worker)
+        agents = {session["agent_id"]}
+        if binding:
+            agents.add(binding["source_agent_id"])
+        original = settings.get("permissions", {})
+
+        def guard(name=None, *, launch=False):
+            # The dispatcher binds the tool name for the final native launch.
+            # The existing Worker guard uses the Store's thread-safe read locks.
+            try:
+                if (launch or name is None) and binding and self.tasks.worker_guard(session["id"], run_id) != binding:
+                    raise PermissionError
+                for agent_id in agents:
+                    latest = load_config(self.data_dir, agent_id=agent_id, project_id=session["project_id"],
+                                         cwd=scope_cwd, include_instructions=False)
+                    current = self._scope_settings(latest, {"cwd": scope_cwd})
+                    if (narrow_sandbox(captured, current["sandbox"]) != captured
+                            or settings.get("hooks", []) != current.get("hooks", [])
+                            or any(root.resolve() != root or not any(root.is_relative_to(base)
+                                   for base in current["allowed_roots"]) for root in roots)
+                            or (worker_dir is not None and worker_dir.resolve() != worker_dir)):
+                        raise PermissionError
+                    live = current["permissions"]
+                    for tool in (name,) if name else COMMANDS:
+                        if (tool in original.get("denied_tools", []) or
+                                original.get("allowed_tools") is not None and tool not in original["allowed_tools"]):
+                            continue
+                        if (tool in live["denied_tools"]
+                                or live["allowed_tools"] is not None and tool not in live["allowed_tools"]
+                                or tool in original.get("auto_approve_tools", []) and tool not in live["auto_approve_tools"]
+                                or tool in live["ask_tools"] and tool not in original.get("ask_tools", [])):
+                            raise PermissionError
+            except Exception:  # noqa: BLE001 - a missing/invalid grant never authorizes execution
+                raise PermissionError("Sandbox authority changed; start a new run under the current policy") from None
+
+        return policy, guard
 
     @staticmethod
     def _run_config(settings):
@@ -467,10 +607,14 @@ class RunCoordinator:
             self._controls[rid] = asyncio.Event()
             try:
                 payload = self.store.run_request(rid)
-                async with self._capacity:
+                async with CapacityLease(self._capacity) as lease:
                     if self._closed or self.store.get_run(rid)["status"] != "queued":
                         continue
                     engine, services, resources = await self._build_engine(run, payload, resources=resources)
+                    if payload.get("subagents", "off") != "off":
+                        services["subagent_run"] = SubagentRun(self, rid, lease)
+                    if (services.get("task_binding") or {}).get("subagent_mode"):
+                        services["subagent_capacity"] = lease
                     self._engines[rid] = engine
                     with self.store.transaction() as db:
                         config = {**to_dict(engine.config), "_runtime_identity": engine._runtime_identity()}
@@ -501,10 +645,15 @@ class RunCoordinator:
     async def _build_engine(self, run, payload, *, resources=None, need_model=True, context_only=False):
         settings = payload["snapshot"]
         task_binding = self.tasks.worker_binding(run["session_id"])
+        mode = payload.get("subagents", "off")
+        if mode != "off" and (mode not in ("review", "work", "auto") or task_binding or payload["unattended"]
+                              or payload.get("kind") or "automation_selection_mode" in payload):
+            raise StateError("Invalid subagent parent binding")
         marker = settings.get("_local_task")
         if bool(task_binding) != bool(marker) or (task_binding and any(
                 marker.get(key) != task_binding.get(key)
-                for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role"))):
+                for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role", "subagent_mode",
+                            "initial_budget", "shared_budget", "is_verifier", "runtime_worker"))):
             raise StateError("Captured task binding no longer matches its Worker")
         if task_binding:
             self.tasks.worker_guard(run["session_id"], run["id"])
@@ -519,7 +668,7 @@ class RunCoordinator:
                                project_id=payload["project_id"], history_search=self.store.search_messages)
         registry = Registry(self.base_tools + build_interaction_tools())
         from aster.tools.tasks import build_task_tools
-        for tool in build_task_tools():
+        for tool in build_task_tools(subagents=mode):
             registry.register(tool)
         from aster.tools.github import build_github_tools
         for tool in build_github_tools():
@@ -535,6 +684,10 @@ class RunCoordinator:
             registry.register(tool)
         structured_memory = StructuredMemory(self.store, memory)
         trusted_extensions = read_yaml(self.data_dir / "config.yaml")
+        _check_host_extensions(settings, trusted_extensions,
+                               read_yaml(self.data_dir / "agents" / payload["agent_id"] / "config.yaml"))
+        sandbox, sandbox_guard = self._sandbox_for_run(settings, payload, task_binding,
+                                                       self.store.get_session(run["session_id"]), run["id"])
         # Capture is trusted global opt-in. Project/Agent/run overlays cannot
         # enable it or choose a credential; malformed optional settings do not
         # prevent the primary conversation from running.
@@ -544,6 +697,7 @@ class RunCoordinator:
         except (ValueError, TypeError):
             auto_memory_config = {"enabled": False}
         services = {**(self.factory.services if self.factory else {}), "store": self.store, "coordinator": self,
+                    "sandbox": sandbox, "sandbox_guard": sandbox_guard,
                     "skill_scope": scope, "memory": memory, "questions": None if payload["unattended"] else self.questions, "registry": registry,
                     "unattended": payload["unattended"], "agent_id": payload["agent_id"], "project_id": payload["project_id"],
                     "allowed_roots": [Path(value).resolve() for value in settings.get("allowed_roots", [settings["cwd"]])],
@@ -587,7 +741,8 @@ class RunCoordinator:
             for tool in extra:
                 registry.register(tool)
         resources = [] if resources is None else resources
-        if not context_only and (settings.get("mcp_servers") or self._mcp_clients):
+        supervised_reader = task_binding and task_binding.get("subagent_mode") and task_binding["role"] == "reader"
+        if not context_only and not supervised_reader and (settings.get("mcp_servers") or self._mcp_clients):
             client = await self._mcp_client_for(settings, scope=(payload["agent_id"], payload["project_id"], settings["cwd"]))
             try:
                 mcp_tools = await client.list_tools(admission=True)
@@ -604,10 +759,27 @@ class RunCoordinator:
         permissions = settings.get("permissions", {})
         allowed = permissions.get("allowed_tools")
         denied = set(permissions.get("denied_tools", []))
+        if sandbox.mode == "read-only":
+            denied.update(WORKSPACE_WRITES)
         if allowed is not None:
             denied.update(spec.name for spec in registry.specs() if spec.name not in allowed)
+        if task_binding and task_binding.get("subagent_mode"):
+            if allowed is None:
+                raise StateError("Subagent tool ceiling is missing")
+            registry = Registry([tool for tool in registry.all_tools()
+                                 if tool.spec.name not in denied and scope.check_tool(tool.spec.name)
+                                 and (task_binding["role"] != "reader" or tool.spec.risk == "read")])
+            services["registry"] = registry
         policy = PermissionPolicy(allowed_tools=set(permissions.get("auto_approve_tools", [])),
                                   denied_tools=denied, always_ask=set(permissions.get("ask_tools", [])))
+        # Implicit file refresh during compaction cannot prompt or run Hooks.
+        # A normal file_read still follows the complete dispatcher path.
+        file_tool = registry.get("file_read")
+        services["file_observation_enabled"] = bool(
+            file_tool and file_tool.spec.risk == "read" and "file_read" not in denied | policy.always_ask
+            and not any(hook["event"] in {"PreToolUse", "PostToolUse"}
+                        and (hook.get("tool_names") is None or "file_read" in hook["tool_names"])
+                        for hook in settings.get("hooks", [])))
         # A small stable base and explicit discovery keep large MCP catalogues out
         # of every request. Visibility never confers execution authorization.
         base = {"directory_list", "glob", "text_search", "file_read", "tool_search", "use_skill",
@@ -618,7 +790,25 @@ class RunCoordinator:
                 and scope.check_tool(webhook.spec.name)
                 and (not task_binding or task_binding.get("role") != "reader")):
             services["active_tools"].add(webhook.spec.name)
+        if mode != "off":
+            mandatory = mode != "auto" or payload.get("subagent_options", {}).get("followup")
+            if "task_delegate" in denied or not scope.check_tool("task_delegate"):
+                if mandatory:
+                    raise StateError("Delegation is restricted by policy or the selected Skill")
+            elif mandatory:
+                services["active_tools"] = {"task_delegate"}
+            else:
+                services["active_tools"].add("task_delegate")
+            if payload.get("subagent_options", {}).get("edit_plan"):
+                policy.always_ask.add("task_delegate")
+        if (mode in ("off", "auto") and not context_only and any(spec.name in COMMANDS | WORKSPACE_WRITES and spec.name not in denied
+                and scope.check_tool(spec.name) for spec in registry.specs())):
+            services["sandbox_guidance"] = sandbox.guidance()
         run_config = self._run_config(settings)
+        if task_binding and task_binding.get("subagent_mode") and task_binding.get("shared_budget"):
+            # Preserve the nominal share in the immutable snapshot. The live
+            # run may borrow only through atomic group reservations in Store.
+            run_config = dataclasses.replace(run_config, **task_binding["shared_budget"])
         pin = settings.get("_provider")
         legacy_profile = pin is None
         if not pin and need_model and not self.model_factory:
@@ -863,6 +1053,8 @@ class RunCoordinator:
         session = self.store.get_session(session_id)
         snapshot = load_config(self.data_dir, agent_id=session["agent_id"], project_id=session["project_id"], cwd=Path(session["cwd"]))
         task_binding = self.tasks.worker_binding(session_id)
+        if task_binding and task_binding.get("subagent_mode"):
+            raise StateError("Use the supervising conversation to manage a subagent")
         worker_execution = self.tasks.worker_execution(session_id) if task_binding else None
         settings = worker_execution["snapshot"] if worker_execution else self._scope_settings(snapshot, session)
         if task_binding:
@@ -882,6 +1074,8 @@ class RunCoordinator:
             captured = self.capture_automation_execution(session_id, selection=self.session_selection(session_id))
             payload.update({key: captured[key] for key in ("snapshot", "version", "instructions", "selection", "selected_skill_snapshot")})
             settings = payload["snapshot"]
+        settings["sandbox"] = cap_sandbox(settings.get("sandbox", {}), unattended=unattended,
+                                          role=task_binding and task_binding["role"])
         run, _ = self.store.create_run(session["id"], config=to_dict(self._run_config(settings)), request_payload=payload)
         rid = run["id"]
         cancel = self._controls[rid] = asyncio.Event()
@@ -995,6 +1189,12 @@ class RunCoordinator:
         payload = self.store.run_request(run_id)
         if payload.get("kind") in {"tool_action", "compaction"}:
             raise StateError("Tool-only actions require reconciliation; model recovery is not applicable")
+        if (self.tasks.worker_binding(run["session_id"]) or {}).get("subagent_mode"):
+            raise StateError("A subagent cannot be independently replayed")
+        if payload.get("subagents", "off") != "off":
+            if unattended:
+                raise StateError("Recover the supervising conversation interactively")
+            SubagentRun.check_recovery(self, run_id)
         if check_current_config:
             session = self.store.get_session(run["session_id"])
             current = load_config(self.data_dir, agent_id=session["agent_id"], project_id=session["project_id"], cwd=Path(session["cwd"]))
@@ -1006,10 +1206,12 @@ class RunCoordinator:
         owner = asyncio.current_task()
         self._recovery_tasks.add(owner)
         try:
-            async with gate, self._capacity:
+            async with gate, CapacityLease(self._capacity) as lease:
                 if control.is_set() or self._closed:
                     return self._cancelled_recovery(run_id)
                 engine, services, resources = await self._build_engine(run, payload, resources=resources)
+                if payload.get("subagents", "off") != "off":
+                    services["subagent_run"] = SubagentRun(self, run_id, lease)
                 if control.is_set() or self._closed:
                     return self._cancelled_recovery(run_id)
                 if recovery_limits:

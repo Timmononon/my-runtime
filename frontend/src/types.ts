@@ -1,3 +1,5 @@
+import type { TaskTicket, TaskWorker } from "./taskTypes";
+
 export interface Session {
   id: string;
   title: string;
@@ -10,6 +12,16 @@ export interface Session {
   lineage?: Lineage;
   selection?: RunSelection;
   selection_warning?: string;
+  local_task?: {
+    ticket_id: string;
+    worker_id: string;
+    role?: string;
+    subagent_mode?: "review" | "work" | "auto";
+    failed_run_id?: string;
+    source_session_id?: string;
+    parent_run_id?: string;
+    retired?: boolean;
+  } | null;
 }
 export interface RunSelection {
   provider_id: string;
@@ -89,11 +101,58 @@ export interface MessageRecord {
   created_at: number;
   message: ChatMessage;
 }
+export type SubagentMode = "off" | "review" | "work" | "auto";
+export type SubagentOptions = {
+  edit_plan?: boolean;
+  verify?: boolean;
+  profiles?: string[];
+  share_attachments?: string[];
+  followup?: { run_id: string; worker_id: string };
+};
+export type SubagentRole = {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  role: "reader" | "worker";
+  model?: string | null;
+  reasoning_effort?: string | null;
+  builtin?: boolean;
+};
+export type Assignment = {
+  title: string;
+  goal: string;
+  role?: "reader" | "worker";
+  weight?: number;
+  required_reads?: string[];
+  required_writes?: string[];
+  profile?: string;
+  attachments?: string[];
+};
+export type AssignmentPlan = { title: string; goal: string; workers: Assignment[] };
+export type AssignmentChoices = {
+  profiles: Pick<SubagentRole, "id" | "name" | "role" | "model" | "reasoning_effort">[];
+  attachments: { attachment_id: string; filename: string }[];
+};
+export type SubagentTicket = Pick<
+  TaskTicket,
+  "id" | "source_session_id" | "parent_run_id" | "title" | "state" | "attention"
+> & {
+  workers: Pick<
+    TaskWorker,
+    "id" | "title" | "role" | "state" | "session_id" | "run_id" | "pending_requests"
+  >[];
+};
 export interface Run {
   id: string;
   kind?: string;
   session_id: string;
   status: string;
+  subagents?: SubagentMode;
+  subagent_options?: SubagentOptions;
+  subagent_sandbox?: CommandSandbox;
+  subagent_choices?: AssignmentChoices;
+  subagent_ticket?: SubagentTicket | null;
   requires_reconciliation?: boolean;
   answer?: string;
   error?: string | null;
@@ -110,12 +169,26 @@ export interface Run {
     total?: number;
   };
 }
+export interface CommandSandbox {
+  mode: "read-only" | "workspace-write" | "danger-full-access";
+  network_access: boolean;
+}
+export type TurnSandbox = Exclude<CommandSandbox["mode"], "danger-full-access">;
+export interface SandboxStatus {
+  available: boolean;
+  backend: "mxc";
+  version: string;
+  reason: string | null;
+}
 export interface Pending {
   id: string;
   kind: string;
   state: string;
   payload: {
+    editable?: boolean;
+    subagent_mode?: SubagentMode;
     tool_name?: string;
+    sandbox?: CommandSandbox;
     arguments?: Record<string, unknown>;
     risk?: string;
     question?: string;
@@ -157,6 +230,7 @@ export interface ContextUsage {
   updated_at: number | null;
 }
 export interface SessionDetail extends Session {
+  subagent_turns?: SubagentTurn[];
   requires_reconciliation?: boolean;
   messages: MessageRecord[];
   runs: Run[];
@@ -174,6 +248,11 @@ export interface SessionDetail extends Session {
     };
   } | null;
 }
+export type SubagentTurn = {
+  run_id: string;
+  ticket_id: string;
+  tool_call_id: string;
+};
 export interface RuntimeEvent {
   event_id: number;
   type: string;
@@ -202,6 +281,17 @@ export interface Mail {
 }
 export interface Performance {
   phase: string;
+  subagent_summary?: {
+    workers: number;
+    model_requests: number | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    cost_estimate: {
+      status: "estimated" | "unknown";
+      amount: string | null;
+      currency: string | null;
+    };
+  };
   phase_seconds: Record<string, number>;
   usage: Usage[];
   budget: Run["budget"];
@@ -304,6 +394,8 @@ export interface ManagedHook {
 export interface RuntimeManagement {
   schema_version: number;
   revision: string;
+  sandbox?: CommandSandbox;
+  sandbox_status?: SandboxStatus;
   agents: ManagedAgent[];
   mcp_servers: ManagedMCP[];
   hooks: ManagedHook[];

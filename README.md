@@ -5,7 +5,8 @@ Aster 是面向 Windows 的本地 AI 助手，支持 DeepSeek 和 OpenAI 兼容�
 ## 主要功能
 
 - 按项目管理对话，支持附件、历史搜索、分支和侧边聊天。
-- 读写文件、运行 PowerShell / WSL、操作浏览器、提取文档内容。
+- 从「＋ → 子智能体」为本轮选择[自动判断、只读审查或分工执行](docs/subagents.md)。可调整分工、指定附件、启用独立复核和查看证据。
+- 在 [Windows 命令沙箱](docs/windows-sandbox.md)中执行 PowerShell 和本地程序，也能读写文件、操作浏览器和提取文档。
 - 配置不同助手，通过 Skills 和 MCP 扩展能力。
 - 保存带来源的记忆，按需开启自动记忆和语义检索。
 - 创建自动化任务、分配 Worker，并连接 GitHub 跟进 Issue、PR 和 CI。
@@ -14,7 +15,9 @@ Aster 是面向 Windows 的本地 AI 助手，支持 DeepSeek 和 OpenAI 兼容�
 
 ## 快速开始
 
-在 Windows 10 或 11 x64 上双击安装包，跟随向导安装，再从开始菜单打开 **Aster**。安装包内置 Electron、Python 和工作台，支持离线安装。[下载 Windows x64 安装包](https://github.com/Timmononon/my-runtime/releases/download/0.1.22/Aster-Setup-0.1.22-win-x64.exe) · [所有版本](https://github.com/Timmononon/my-runtime/releases)
+在 Windows 10 或 11 x64 上双击安装包，跟随向导安装，再从开始菜单打开 **Aster**。安装包内置 Electron、Python 和工作台，支持离线安装。[下载 Windows x64 安装包](https://github.com/Timmononon/my-runtime/releases/download/0.1.23/Aster-Setup-0.1.23-win-x64.exe) · [所有版本](https://github.com/Timmononon/my-runtime/releases)
+
+**升级提示**　普通命令默认只能写入获准工作区，不能联网。受限命令需要符合 [MXC 要求](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md) 的 Windows 11 x64。无法启用隔离时，Aster 会拒绝受限命令。WSL 仅适用于有人值守的完全访问模式。
 
 首次启动会自动登录本机工作台。点击首页的「配置模型密钥」，在 DeepSeek 的「API Key」中填入自己的密钥，点「保存提供商」即可开始对话。其他兼容服务可以在同一页添加。之后可从「我的工作空间 → 设置 → 模型提供商」修改。飞书和 GitHub 按需连接到使用者自己的账号。
 
@@ -54,4 +57,4 @@ $asterPython = (Resolve-Path '.\.venv\Scripts\python.exe').Path
 
 ## 第三方许可
 
-第三方组件的来源与许可证见[内置技能声明](src/aster/packages/bundled/THIRD_PARTY_NOTICES.md)、[评测声明](src/aster/evaluation/NOTICE.md)和 [BFCL 声明](src/aster/evaluation/_vendor/bfcl_v4/NOTICE.md)。
+第三方组件的来源与许可证见[内置技能声明](src/aster/packages/bundled/THIRD_PARTY_NOTICES.md)、[评测声明](src/aster/evaluation/NOTICE.md)、[BFCL 声明](src/aster/evaluation/_vendor/bfcl_v4/NOTICE.md)和 [Microsoft MXC 许可](src/aster/sandbox/vendor/win-x64/LICENSE.md)。

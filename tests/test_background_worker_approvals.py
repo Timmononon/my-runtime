@@ -94,8 +94,8 @@ async def pending(coordinator, item, kind="approval"):
     raise AssertionError("Task did not reach its human inbox")
 
 
-async def settle(coordinator, item):
-    for _ in range(200):
+async def settle(coordinator, item, *, attempts=200):
+    for _ in range(attempts):
         await coordinator.tasks.tick()
         current = coordinator.tasks.get_ticket(item["id"])
         if current["state"] in {"completed", "failed", "cancelled", "needs_reconciliation"}:
@@ -285,6 +285,7 @@ async def test_actual_compaction_keeps_trusted_routing_in_main_requests_and_loss
 @pytest.mark.skipif(os.name != "nt" or not shutil.which("powershell"), reason="Windows PowerShell required")
 async def test_real_windows_shell_waits_for_task_approval_before_touching_files(tmp_path):
     from aster.platform.processes import ProcessSupervisor
+    from aster.sandbox.native import native_probe
     from aster.tools.process import ProcessTool
 
     supervisor = ProcessSupervisor()
@@ -299,7 +300,17 @@ async def test_real_windows_shell_waits_for_task_approval_before_touching_files(
             target = Path(waiting["workers"][0]["cwd"]) / "shell-approved.txt"
             assert not target.exists()
             assert (await client.post(f"/approvals/{request['id']}/decision", json={"approved": True})).json()["accepted"]
-            assert (await settle(coordinator, item))["state"] == "completed"
-            assert target.read_text().strip() == "approved"
+            # Include cold Windows ProcessContainer creation and PowerShell startup.
+            done = await settle(coordinator, item, attempts=1500)
+            entry, = coordinator.store.tool_executions(waiting["workers"][0]["run_id"])
+            result = entry["result"]
+            if native_probe()["available"]:
+                assert done["state"] == "completed"
+                assert target.read_text().strip() == "approved"
+                assert not result["is_error"] and result["data"]["sandbox"]["backend"] == "mxc"
+            else:
+                assert not target.exists()
+                assert result["is_error"] and result["outcome"] == "not_executed"
+                assert result["error_category"] == "sandbox" and result["data"]["pid"] is None
     finally:
         await supervisor.close()

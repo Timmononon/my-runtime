@@ -24,7 +24,15 @@ from aster.engine.task_control import CONTROL_SYSTEM, TaskControlError, TaskCont
 from aster.engine.task_control import POLICY as TASK_CONTROL_POLICY
 from aster.policy import ApprovalBroker, PermissionPolicy, QuestionBroker
 from aster.state import SessionBusy, StateError, Store
-from aster.state.store import TERMINAL, BudgetExceeded, DeadlineExceeded, dumps, identifier
+from aster.state.store import (
+    TERMINAL,
+    BudgetExceeded,
+    DeadlineExceeded,
+    ReconciliationRequired,
+    dumps,
+    identifier,
+)
+from aster.state.subagent_budget import ShareInUse
 from aster.tools.registry import Registry
 
 
@@ -152,7 +160,7 @@ class Engine:
             return False
         event.set()
         if self.approvals:
-            self.approvals.cancel_run(run_id)
+            self.approvals.cancel_run(run_id, steered=True)
         for pending in self.store.pending_requests(run_id):
             if pending["kind"] == "question":
                 self.store.resolve_pending(pending["id"], None, state="cancelled")
@@ -243,11 +251,15 @@ class Engine:
         artifact_dir = self.artifact_root / sid / rid
         artifact_dir.mkdir(parents=True, exist_ok=True)
         tool_services = {**self.services, **(services or {})}
+        supervision = tool_services.get("subagent_run")
+        force_delegation = bool(supervision and not supervision.optional)
         tool_services.setdefault("store", self.store)
         tool_services.setdefault("registry", self.registry)
         tool_services.setdefault("agent_id", session["agent_id"])
         tool_services.setdefault("project_id", session["project_id"])
         tool_services.setdefault("questions", QuestionBroker(self.store))
+        if guidance := tool_services.get("sandbox_guidance"):
+            run = {**run, "system": run["system"] + "\n\n" + guidance}
         if task_context := tool_services.get("task_runtime_context"):
             # This is current Runtime routing context, not another transcript
             # entry or a rewrite of the immutable captured run/snapshot. Using
@@ -365,6 +377,16 @@ class Engine:
             nonlocal token_total, task_action, task_context_extra, capability_reply, capability_context_extra
             task_action = False
             capability_reply = False
+            if supervision and supervision.ticket:
+                # The approved batch has already run. A new control step must
+                # never dispatch more work during the tool-free synthesis.
+                supervision.prepare_synthesis(messages, run["system"], config)
+                summary = await self._generate(messages, run["system"], context,
+                                               dataclasses.replace(config, model_retries=0), deadline,
+                                               tools_override=[], purpose="subagent_synthesis")
+                supervision.guard()
+                return summary
+            purpose = "subagent_delegation" if force_delegation else "main"
             if capability_gate is not None:
                 scope = context.services.get("skill_scope")
                 offered = [spec for spec in self._offered_specs(context)
@@ -410,13 +432,13 @@ class Engine:
                         # execution consumes another step from the SAME cap.
                         if token_total >= config.max_total_tokens:
                             raise ContextBudgetExceeded("Capability checking exhausted the shared token budget")
-                        outcome.iterations = self.store.reserve_iteration(rid, config.max_iterations)
+                        outcome.iterations = await self._reserve(context, self.store.reserve_iteration, rid, config.max_iterations)
                 if capability_gate.current["status"] in {"missing_capability", "needs_clarification"}:
                     capability_reply = True
                     return ModelTurn(capability_gate.current["reply"], finish_reason="completed")
-                return await self._generate(messages, run["system"], context, config, deadline)
+                return await self._generate(messages, run["system"], context, config, deadline, purpose=purpose)
             if task_control is None:
-                return await self._generate(messages, run["system"], context, config, deadline)
+                return await self._generate(messages, run["system"], context, config, deadline, purpose=purpose)
             scope = context.services.get("skill_scope")
             offered = [spec for spec in self._offered_specs(context)
                        if spec.name not in self.policy.denied_tools
@@ -457,13 +479,13 @@ class Engine:
                 return ModelTurn(decision["reply"], finish_reason="completed")
             # The outer iteration reserved the control request. The following
             # native action request spends another step from that same cap.
-            outcome.iterations = self.store.reserve_iteration(rid, config.max_iterations)
+            outcome.iterations = await self._reserve(context, self.store.reserve_iteration, rid, config.max_iterations)
             if token_total >= config.max_total_tokens:
                 raise ContextBudgetExceeded("Task control exhausted the shared token budget")
             selected = [spec for spec in offered if spec.name in decision["next_tools"]]
             task_action = True
             return await self._generate(messages, task_control.action_system(run["system"]), context,
-                config, deadline, tools_override=selected, purpose="main")
+                config, deadline, tools_override=selected, purpose=purpose)
         try:
             await event("run.started", {"recovered": run["resume_attempts"] > 0})
             hooks = tool_services.get("hooks")
@@ -471,6 +493,12 @@ class Engine:
                 await hooks.run("SessionStart", {"session_id": sid, "run_id": rid}, context)
             messages = [self._budget_tool_message(message, context, config.tool_output_chars)
                         if message.role == "tool" else message for message in self.store.active_history(sid)]
+            if supervision and run["resume_attempts"]:
+                # Recovery may have repaired a committed tool pair. Checkpoint
+                # that original receipt before deriving any live result view.
+                checkpoint(messages)
+                await supervision.join(context, messages, config)
+                checkpoint(messages)
             tool_count = budget["tool_calls"]
             token_total = sum((item.get("input_tokens") or 0) + (item.get("output_tokens") or 0)
                               for item in self.store.usage(rid))
@@ -490,7 +518,7 @@ class Engine:
                 if cancel.is_set():
                     outcome.status = "timed_out" if deadline_expired.is_set() else "cancelled"
                     break
-                outcome.iterations = self.store.reserve_iteration(rid, config.max_iterations)
+                outcome.iterations = await self._reserve(context, self.store.reserve_iteration, rid, config.max_iterations)
                 if token_total >= config.max_total_tokens:
                     outcome.status, outcome.error = "budget_exhausted", "Configured token budget exhausted"
                     break
@@ -499,7 +527,8 @@ class Engine:
                 messages.extend(injected)
                 steer.clear()
                 try:
-                    shaped = await compaction.prepare(messages, allow_helpers=not defer_compaction_helpers)
+                    shaped = await compaction.prepare(messages, allow_helpers=not defer_compaction_helpers
+                                                      and not (supervision and supervision.ticket))
                     defer_compaction_helpers = False
                 except SteeringInterrupt:
                     defer_compaction_helpers = True
@@ -516,8 +545,18 @@ class Engine:
                     turn = await generate_turn()
                 except SteeringInterrupt:
                     await event("run.steered", {"phase": "model"})
+                    if supervision and supervision.ticket:
+                        injected = self.store.drain_messages(sid, rid)
+                        if not injected:
+                            outcome.status, outcome.error = "failed", "Synthesis interrupted without new instructions"
+                            break
+                        compaction.protect(injected)
+                        messages.extend(injected)
+                        checkpoint(messages)
                     continue
                 except Exception as error:
+                    if supervision and supervision.ticket:
+                        raise
                     category = getattr(error, "category", "")
                     if category in ("context_length", "context_length_exceeded", "context_overflow") and not reactive_used:
                         reactive_used = True
@@ -534,13 +573,13 @@ class Engine:
                             # A reactive retry of the opt-in policy starts with
                             # a fresh accounted decision, not a stale plan.
                             if task_control is not None or capability_gate is not None:
-                                outcome.iterations = self.store.reserve_iteration(rid, config.max_iterations)
+                                outcome.iterations = await self._reserve(context, self.store.reserve_iteration, rid, config.max_iterations)
                             turn = await generate_turn()
                         except SteeringInterrupt:
                             continue
                     else:
                         raise
-                if task_control is None and not capability_reply:
+                if (task_control is None and not capability_reply) or (supervision and supervision.ticket):
                     compaction.observe_usage(messages, turn.usage)
                 elif task_action:
                     # Dynamic control notes and narrowed schemas have another
@@ -549,7 +588,7 @@ class Engine:
                                               if turn.usage.input_tokens is not None else None)
                 token_total += (turn.usage.input_tokens or 0) + (turn.usage.output_tokens or 0)
                 await event("model.usage", to_dict(turn.usage))
-                if capability_gate is not None and steer.is_set():
+                if capability_gate is not None and steer.is_set() and not (supervision and supervision.ticket):
                     await event("run.steered", {"phase": "model"})
                     continue
                 if cancel.is_set():
@@ -559,6 +598,40 @@ class Engine:
                     outcome.status, outcome.error = "failed", f"Incomplete model response: {turn.finish_reason}"
                     await event("model.incomplete", {"finish_reason": turn.finish_reason})
                     break
+                worker_mode = (tool_services.get("task_binding") or {}).get("subagent_mode")
+                policy_stopped = (capability_reply or (task_control is not None and
+                                  task_control.current_state.get("decision") in {"clarify", "unsupported"}))
+                if policy_stopped and (force_delegation or worker_mode) and not (supervision and supervision.ticket):
+                    # Keep the policy's actual limitation or clarification visible.
+                    # Neither an unstarted assignment nor a blocked child finished.
+                    assistant = Message("assistant", turn.text)
+                    self.store.append_message(sid, rid, assistant)
+                    messages.append(assistant)
+                    outcome.status, outcome.text = "failed", turn.text
+                    outcome.error = "The readiness policy blocked the supervised assignment"
+                    checkpoint(messages)
+                    break
+                if worker_mode and not turn.tool_calls and not turn.text.strip():
+                    outcome.status, outcome.error = "failed", "Subagent returned no findings"
+                    break
+                delegating = bool(supervision and any(call.name == "task_delegate" for call in turn.tool_calls))
+                if supervision:
+                    if supervision.ticket:
+                        # A human correction may race with the provider's last
+                        # delta. Reuse this batch, charge the old response and
+                        # only request a revision if budget still permits it.
+                        injected = self.store.drain_messages(sid, rid)
+                        if injected:
+                            compaction.protect(injected)
+                            messages.extend(injected)
+                            checkpoint(messages)
+                            continue
+                        if turn.tool_calls or not turn.text.strip():
+                            outcome.status, outcome.error = "failed", "Subagent synthesis requires a text answer without tools"
+                            break
+                    elif (force_delegation or delegating) and (len(turn.tool_calls) != 1 or not delegating):
+                        outcome.status, outcome.error = "failed", "Subagent mode requires one standalone task_delegate call"
+                        break
                 ids = [call.id for call in turn.tool_calls]
                 old_ids = self.store.tool_call_ids(rid) | {call.id for message in messages for call in message.tool_calls}
                 old_ids.update(item["call_id"] for message in messages for item in message.provider_items
@@ -567,9 +640,18 @@ class Engine:
                     raise StateError("Model returned missing, repeated or reused tool call IDs")
                 assistant = Message("assistant", turn.text, tool_calls=copy.deepcopy(turn.tool_calls),
                                     provider_items=copy.deepcopy(turn.provider_items))
+                if delegating:
+                    assistant.metadata["subagent_delegation"] = True
                 self.store.append_message(sid, rid, assistant)
                 messages.append(assistant)
                 if not turn.tool_calls:
+                    if supervision and supervision.ticket:
+                        outcome.text = turn.text
+                        outcome.status = supervision.ticket["state"]
+                        if outcome.status != "completed":
+                            outcome.error = "Some subagents did not complete. Review the ticket and partial evidence."
+                        checkpoint(messages)
+                        break
                     if task_action:
                         # A textual claim from an execution step is not the
                         # completion check. Reassess it against actual evidence.
@@ -593,7 +675,8 @@ class Engine:
                     outcome.status, outcome.error = "budget_exhausted", "Repeated no-progress tool calls"
                 else:
                     try:
-                        tool_count = self.store.reserve_tool_calls(rid, len(turn.tool_calls), config.max_tool_calls)
+                        tool_count = await self._reserve(context, self.store.reserve_tool_calls, rid,
+                                                         len(turn.tool_calls), config.max_tool_calls)
                         if task_control is not None and any(call.name not in task_control.current_state.get("next_tools", [])
                                                            for call in turn.tool_calls):
                             # Preserve every proposed call and pair it with a
@@ -638,6 +721,26 @@ class Engine:
                     break
                 if outcome.status in TERMINAL:
                     break
+                if delegating:
+                    if results[0].is_error:
+                        if (steer.is_set() and not cancel.is_set() and results[0].outcome == "not_executed"
+                                and results[0].error_category == "steered"
+                                and any(item["steering"] for item in self.store.list_mailbox(sid))
+                                and not self.store.has_unresolved(sid)
+                                and not supervision.tasks.subagent_ticket(rid)
+                                and not any(item["tool_name"] == "task_delegate"
+                                            for item in self.store.tool_executions(rid))):
+                            # Human steering withdrew an unapproved proposal.
+                            # A new complete call must pass admission again.
+                            await event("run.steered", {"phase": "subagent_delegation"})
+                            continue
+                        outcome.status = ("timed_out" if deadline_expired.is_set() else
+                                          "cancelled" if cancel.is_set() else "failed")
+                        outcome.error = (results[0].content if results[0].error_category == "worker_limit" else
+                                         f"Subagent delegation was not accepted ({results[0].error_category or 'failed'})")
+                        break
+                    await supervision.join(context, messages, config)
+                    checkpoint(messages)
             else:
                 outcome.status, outcome.error = "budget_exhausted", "Configured model-iteration limit reached"
             if outcome.status == "running":
@@ -647,6 +750,8 @@ class Engine:
             outcome.status = "timed_out" if deadline_expired.is_set() else "cancelled"
         except DeadlineExceeded as error:
             outcome.status, outcome.error = "timed_out", str(error)
+        except ReconciliationRequired as error:
+            outcome.status, outcome.error = "needs_reconciliation", str(error)
         except (ContextBudgetExceeded, BudgetExceeded) as error:
             outcome.status, outcome.error = "budget_exhausted", str(error)
         except TimeoutError:
@@ -695,8 +800,9 @@ class Engine:
             except Exception:  # noqa: BLE001 - extension failures are diagnostics, but their ledger remains authoritative.
                 await event("hook.failed", {"event": "Stop"})
         # If cancellation raced with an external write, unknown wins over cancelled.
-        if any(item["state"] in ("dispatching", "outcome_unknown") and item["risk"] != "read"
-               for item in self.store.tool_executions(rid)):
+        if (supervision and self.store.has_unresolved(sid)) or any(
+                item["state"] in ("dispatching", "outcome_unknown") and item["risk"] != "read"
+                for item in self.store.tool_executions(rid)):
             outcome.status, outcome.error = "needs_reconciliation", "A dispatched action needs verification"
         await event("run.finishing", {"status": outcome.status})
         finished = self.store.finish_run(rid, outcome.status, answer=outcome.text, error=outcome.error,
@@ -709,6 +815,34 @@ class Engine:
         self._active.pop(rid, None)
         self._steering.pop(rid, None)
         return outcome
+
+    async def _reserve(self, context, reserve, *args, **kwargs):
+        """Wait only before a model/tool boundary, never during a dispatch.
+
+        The waiter's unused share can be lent to another active sibling. That
+        also breaks cycles between competing batches or different counters.
+        No reservation is removed when a waiter or its process disappears.
+        """
+        lease = context.services.get("subagent_capacity")
+        if not lease:
+            return reserve(*args, **kwargs)
+        while True:
+            if context.cancel.is_set():
+                raise asyncio.CancelledError
+            context.services["task_guard"]()
+            try:
+                return reserve(*args, **kwargs)
+            except ShareInUse:
+                self.store._share_waiters.add(context.run_id)
+            lease.release()
+            try:
+                try:
+                    await asyncio.wait_for(context.cancel.wait(), 0.1)
+                except TimeoutError:
+                    pass
+                await lease.resume(context.cancel)
+            finally:
+                self.store._share_waiters.discard(context.run_id)
 
     async def _generate(self, messages, system, context, config, deadline, *, tools_override=None, emit_override=None,
                         purpose=None) -> ModelTurn:
@@ -723,8 +857,8 @@ class Engine:
                      if config.task_control == TASK_CONTROL_POLICY
                      or config.capability_gate in {CAPABILITY_GATE_POLICY, READINESS_GATE_POLICY}
                      else config.max_model_requests)
-            receipt = self.store.begin_model_request(context.run_id, limit=limit,
-                                                      purpose=purpose)
+            receipt = await self._reserve(context, self.store.begin_model_request, context.run_id,
+                                          limit=limit, purpose=purpose)
             offered_tools = self._offered_specs(context) if tools_override is None else tools_override
             began, first_progress, output_received = time.monotonic(), False, False
             await context.emit("model.request", {"request_id": receipt, "model": getattr(self.model, "model", type(self.model).__name__),
@@ -739,7 +873,11 @@ class Engine:
                     await context.emit("model.first_progress", {"request_id": receipt, "latency_ms": round((time.monotonic() - began) * 1000, 3)})
                 await (emit_override or context.emit)(kind, payload)
 
-            task = asyncio.create_task(self.model.generate(copy.deepcopy(messages), offered_tools, system=system,
+            wire = copy.deepcopy(messages)
+            if (supervisor := context.services.get("subagent_run")) and purpose in {
+                    "main", "subagent_delegation", "subagent_synthesis"}:
+                supervisor.prior_context(wire)
+            task = asyncio.create_task(self.model.generate(wire, offered_tools, system=system,
                                                            emit=model_emit, cancel=context.cancel))
             cancelled = asyncio.create_task(context.cancel.wait())
             steered = asyncio.create_task(steer.wait()) if steer else None

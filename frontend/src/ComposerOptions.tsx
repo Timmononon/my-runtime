@@ -1,8 +1,9 @@
 import { Button } from "@heroui/react";
 import { useRef, useState } from "react";
 import { Icon } from "./icons";
+import { SubagentChoices, subagentLabels } from "./Subagents";
 import { Modal, Popup } from "./ui";
-import type { ModelProvider, RunSelection, Skill } from "./types";
+import type { ModelProvider, RunSelection, Skill, SubagentMode } from "./types";
 
 export function ModelOptions({
   providers,
@@ -181,6 +182,9 @@ export function ComposerMenu({
   onCompact,
   onSummarize,
   onSkills,
+  subagents = "off",
+  workflows,
+  onSubagents,
   canCompact,
   compactReason,
   disabled,
@@ -189,11 +193,14 @@ export function ComposerMenu({
   onCompact: () => void;
   onSummarize: () => void;
   onSkills: () => void;
+  subagents?: SubagentMode;
+  workflows?: boolean;
+  onSubagents?: (mode: SubagentMode) => void;
   canCompact: boolean;
   compactReason: string;
   disabled: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState<"options" | "subagents" | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   return (
     <div className="option-anchor" title="添加附件或选择 Skill">
@@ -205,16 +212,34 @@ export function ComposerMenu({
         isIconOnly
         className="composer-plus"
         aria-label="更多输入选项"
-        aria-expanded={open}
+        aria-expanded={!!open}
         isDisabled={disabled}
-        onPress={() => setOpen(!open)}
+        onPress={() => setOpen(open ? null : "options")}
       >
         <Icon name="plus" size={17} />
       </Button>
-      {open && (
+      {open === "subagents" && onSubagents ? (
+        <Popup
+          key="subagents"
+          label="子智能体模式"
+          onClose={() => setOpen(null)}
+          className="composer-popup composer-popover"
+          anchor={trigger.current}
+          align="start"
+        >
+          <SubagentChoices
+            mode={subagents}
+            workflows={workflows}
+            choose={(mode) => {
+              setOpen(null);
+              onSubagents(mode);
+            }}
+          />
+        </Popup>
+      ) : open && (
         <Popup
           label="输入选项"
-          onClose={() => setOpen(false)}
+          onClose={() => setOpen(null)}
           className="composer-popup composer-popover"
           anchor={trigger.current}
           align="start"
@@ -222,19 +247,38 @@ export function ComposerMenu({
           <button
             type="button"
             onClick={() => {
-              setOpen(false);
+              setOpen(null);
               onUpload();
             }}
           >
             <Icon name="attach" size={16} />
             <span>添加附件</span>
           </button>
+          {onSubagents && (
+            <button
+              type="button"
+              aria-label="子智能体"
+              aria-haspopup="dialog"
+              onClick={() => setOpen("subagents")}
+            >
+              <Icon name="branch" size={16} />
+              <span>
+                子智能体
+                <small>
+                  {subagents === "off"
+                    ? "本轮可选只读审查或分工执行"
+                    : `仅本轮 · ${subagentLabels[subagents]}`}
+                </small>
+              </span>
+              <Icon name="chevron" size={14} />
+            </button>
+          )}
           <button
             type="button"
             disabled={!canCompact}
             title={compactReason}
             onClick={() => {
-              setOpen(false);
+              setOpen(null);
               onCompact();
             }}
           >
@@ -251,7 +295,7 @@ export function ComposerMenu({
             disabled={!canCompact}
             title={compactReason}
             onClick={() => {
-              setOpen(false);
+              setOpen(null);
               onSummarize();
             }}
           >
@@ -268,7 +312,7 @@ export function ComposerMenu({
           <button
             type="button"
             onClick={() => {
-              setOpen(false);
+              setOpen(null);
               onSkills();
             }}
           >
