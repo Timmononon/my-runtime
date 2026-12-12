@@ -55,8 +55,6 @@ $asterPython = (Resolve-Path '.\.venv\Scripts\python.exe').Path
 
 后端代码位于 `src/aster`，前端位于 `frontend/src`，测试位于 `tests`。修改前端时需要 Node.js。
 
-主分支保留 `aster evaluate` 和子智能体评测。要运行 `aster bfcl`，请使用 [`codex/bfcl` 分支](https://github.com/Timmononon/my-runtime/tree/codex/bfcl)，其中包含 BFCL 代码、测试和[第三方声明](https://github.com/Timmononon/my-runtime/blob/codex/bfcl/src/aster/evaluation/_vendor/bfcl_v4/NOTICE.md)。
-
 ## 第三方许可
 
-第三方组件的来源与许可证见[内置技能声明](src/aster/packages/bundled/THIRD_PARTY_NOTICES.md)、[评测声明](src/aster/evaluation/NOTICE.md)和 [Microsoft MXC 许可](src/aster/sandbox/vendor/win-x64/LICENSE.md)。
+第三方组件的来源与许可证见[内置技能声明](src/aster/packages/bundled/THIRD_PARTY_NOTICES.md)、[评测声明](src/aster/evaluation/NOTICE.md)、[BFCL 声明](src/aster/evaluation/_vendor/bfcl_v4/NOTICE.md)和 [Microsoft MXC 许可](src/aster/sandbox/vendor/win-x64/LICENSE.md)。
