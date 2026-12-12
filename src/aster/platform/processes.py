@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import ctypes
 import math
@@ -16,9 +17,24 @@ from pathlib import Path
 
 import psutil
 
+from aster.platform.filesystem import windows_path_overflow
 from aster.sandbox import SandboxPolicy, native
 
 MEMORY_CAPTURE_LIMIT_ERROR = "Process output exceeded the bounded in-memory capture limit"
+
+
+def _output_artifact(directory: Path, stream: str) -> tuple[Path, str] | None:
+    """Use the full UUID in the registry even when a legacy Win32 path needs a shorter name."""
+    identity = uuid.uuid4()
+    path = directory / f"{identity.hex}-{stream}.txt"
+    if windows_path_overflow(path):
+        token = base64.urlsafe_b64encode(identity.bytes).rstrip(b"=").decode("ascii")
+        path = directory / f"{token}-{stream}.txt"
+        if windows_path_overflow(path):
+            path = directory / f"{token}.txt"
+            if windows_path_overflow(path):
+                return None
+    return path, identity.hex
 
 
 class WindowsJob:
@@ -203,7 +219,22 @@ class ProcessSupervisor:
                 os.killpg(process.pid, signal.SIGKILL)
 
         try:
-            artifact_dir.mkdir(parents=True, exist_ok=True)
+            outputs = {}
+            if persist_output:
+                # Both destinations must fit before either launch path can execute.
+                # A later reader error could otherwise leave real effects unconfirmed.
+                for stream in ("stdout", "stderr"):
+                    slot = _output_artifact(artifact_dir, stream)
+                    if slot is None:
+                        result.not_executed = True
+                        result.error = "Command output path is too long. Shorten the Aster data directory."
+                        return result
+                    outputs[stream] = slot
+                artifact_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                # Preserve the usual empty directory without requiring an output path.
+                with contextlib.suppress(OSError):
+                    artifact_dir.mkdir(parents=True, exist_ok=True)
             if restricted:
                 from aster.sandbox.launch import prepare_launch
 
@@ -244,8 +275,7 @@ class ProcessSupervisor:
                 job.assign_and_resume(process.pid)
                 resumed = True
             for name, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
-                identity = uuid.uuid4().hex
-                path = artifact_dir / f"{identity}-{name}.txt"
+                path, identity = outputs.get(name, (None, None))
                 capture = {"preview": bytearray(), "size": 0, "written": 0, "error": None}
                 captures[name] = (capture, path, identity)
 
