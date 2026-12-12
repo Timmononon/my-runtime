@@ -127,7 +127,7 @@ def stage_app(app: Path, archive: Path, rcedit: Path, version: str):
     (sources / "assets").mkdir(parents=True)
     for name in ("main.cjs", "renderer.cjs", "preload.cjs", "assets/aster.ico"):
         shutil.copy2(DESKTOP / name, sources / name)
-    for name in ("launch.py", "feishu_connect.py"):
+    for name in ("launch.py", "feishu_connect.py", "upgrade.py"):
         shutil.copy2(DESKTOP / name, resources / name)
     (resources / "tools").mkdir()
     shutil.copy2(ROOT / "scripts" / "Install-FeishuCLI.ps1", resources / "tools" / "Install-FeishuCLI.ps1")
@@ -158,6 +158,8 @@ def build(runtime: Path, output: Path, cache: Path) -> Path:
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         raise ValueError("Windows setup requires a numeric major.minor.patch version")
     validate_runtime(runtime, version)
+    record = runtime / "Lib" / "site-packages" / f"aster_runtime-{version}.dist-info" / "RECORD"
+    record_digest = sha256(record)
     archive = electron_archive(cache)
     output.mkdir(parents=True, exist_ok=True)
     filename = f"Aster-Setup-{version}-win-x64.exe"
@@ -167,6 +169,7 @@ def build(runtime: Path, output: Path, cache: Path) -> Path:
         app = work / "app"
         stage_app(app, archive, rcedit, version)
         subprocess.run([compiler, "/Q", f"/O{work}", f"/DAsterVersion={version}",
+                        f"/DAsterRecordDigest={record_digest}",
                         f"/DDesktopSource={DESKTOP}", f"/DElectronApp={app}",
                         f"/DRuntimeSource={runtime}", f"/DChineseMessages={language}", DESKTOP / "setup.iss"],
                        check=True)

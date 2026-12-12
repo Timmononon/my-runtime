@@ -55,6 +55,9 @@ Filename: "{app}\Aster.exe"; Description: "{cm:LaunchProgram,Aster}"; Flags: pos
 const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Aster.Desktop.Windows_is1';
 
+var
+  Upgrading: Boolean;
+
 function SameFolder(A, B: String): Boolean;
 begin
   Result := CompareText(RemoveBackslashUnlessRoot(ExpandFileName(A)),
@@ -96,15 +99,31 @@ var
   Previous, Target: String;
 begin
   Result := '';
+  Upgrading := False;
   Target := ExpandConstant('{app}');
   if RegQueryStringValue(HKCU, UninstallKey, 'InstallLocation', Previous) and
       (Previous <> '') and DirExists(Previous) then begin
     if not SameFolder(Previous, Target) then
       Result := CustomMessage('PreviousLocation')
     else if not StopInstalledRuntime() then
-      Result := CustomMessage('CloseAster');
+      Result := CustomMessage('CloseAster')
+    else
+      Upgrading := True;
   end else if FolderHasFiles(Target) then
     Result := CustomMessage('EmptyFolder');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Python, Cleaner: String;
+  ExitCode: Integer;
+begin
+  if (CurStep <> ssPostInstall) or not Upgrading then Exit;
+  Python := ExpandConstant('{app}\resources\runtime\python.exe');
+  Cleaner := ExpandConstant('{app}\resources\upgrade.py');
+  if not Exec(Python, '-I -B -S -X utf8 "' + Cleaner + '" {#AsterVersion} {#AsterRecordDigest}',
+      ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+    Log('Old Aster package files may remain. Upgrade cleanup could not be completed.');
 end;
 
 function IsOurLink(Path: String): Boolean;

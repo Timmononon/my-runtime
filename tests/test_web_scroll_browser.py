@@ -160,6 +160,15 @@ async def test_open_reopen_switch_and_return_to_long_history_follow_saved_end(li
                 await send(page, "测试重连 while reading history")
             run = await (await started.value).json()
             await expect(page.locator(".streaming .markdown")).to_contain_text("离线验收")
+            # A single huge wheel delta can be clamped against the previous
+            # frame's scroll range while a new line is added at the bottom.
+            # First observe the UI leaving follow mode, then scroll to the top.
+            await page.locator(".conversation-scroll").hover()
+            await page.mouse.wheel(0, -512)
+            await expect(page.get_by_role("button", name="回到最新消息", exact=True)).to_be_visible()
+            reading = await geometry(page)
+            evidence(f"open-scroll-{width}-left-live-bottom", reading)
+            assert reading["scrollTop"] > 1 and reading["gap"] > 400
             await read_from_top(page)
             await page.locator(".conversation-scroll").evaluate("""el => {
                 window.readingScrollQA = {maxTop:el.scrollTop};
