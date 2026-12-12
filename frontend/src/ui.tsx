@@ -61,13 +61,17 @@ export function Popup({
       "button:not([disabled]),input,select",
     );
     first?.focus({ preventScroll: true });
-    const outside = (event: PointerEvent) => {
+    let restoreFocus = true;
+    const outside = (event: PointerEvent | FocusEvent) => {
       if (
         root.current &&
         !root.current.contains(event.target as Node) &&
         !(anchor || root.current.parentElement)?.contains(event.target as Node)
-      )
+      ) {
+        // An outside press or keyboard move gives focus to the next control.
+        restoreFocus = false;
         close.current();
+      }
     };
     const key = (event: KeyboardEvent) => {
       if (
@@ -100,12 +104,16 @@ export function Popup({
         items[next].focus();
       }
     };
-    document.addEventListener("pointerdown", outside);
+    // Button press handlers can consume the bubbling event. Observe it first,
+    // including when the previous menu lives in a separate portal.
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside, true);
     document.addEventListener("keydown", key);
     return () => {
-      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside, true);
       document.removeEventListener("keydown", key);
-      previous?.focus({ preventScroll: true });
+      if (restoreFocus) previous?.focus({ preventScroll: true });
     };
   }, [anchor]);
   const content = (

@@ -94,7 +94,9 @@ async def assert_waiting(page):
 
 
 async def test_review_joins_real_reads_in_same_chat_and_resets_mode(workbench_server):
-    root = Path(workbench_server["cwd"])
+    # Windows may supply the fixture's TEMP parent using an 8.3 short name.
+    # Compare the receipt itself to the canonical path, without rewriting it.
+    root = Path(workbench_server["cwd"]).resolve(strict=True)
     for name, hours in (("A.txt", 11), ("B.txt", 14)):
         (root / name).write_text(f"Project K: {hours} hours\n", encoding="utf-8")
     async with workbench(workbench_server) as (page, api):

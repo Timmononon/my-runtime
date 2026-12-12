@@ -110,8 +110,11 @@ async def validate(output: Path, report: Path, *, browser=False):
     output.mkdir(parents=True, exist_ok=True)
     require(not any(output.iterdir()), "Use a new empty directory for Skill validation outputs")
     checks = {}
-    with tempfile.TemporaryDirectory(prefix="aster-installed-skills-") as directory:
-        manager = SkillPackageManager(Path(directory) / "home")
+    with tempfile.TemporaryDirectory(prefix="aster-installed-skills-") as temporary:
+        # Windows TEMP may contain an 8.3 alias. Canonicalize only our own
+        # fresh directory before the parser binds its exact output paths.
+        directory = Path(temporary).resolve(strict=True)
+        manager = SkillPackageManager(directory / "home")
         catalog = manager.catalog()
         require({item["name"] for item in catalog} == set(ENTRYPOINTS), "The eight bundled workflows changed")
         for item in catalog:
@@ -124,7 +127,7 @@ async def validate(output: Path, report: Path, *, browser=False):
             raise ValueError("This offline validation has no credential authority")
         scope = SkillScope(registry, bound_skills=list(ENTRYPOINTS), secret_resolver=no_secret)
         context = ToolContext("synthetic-skill-session", "synthetic-skill-run", output,
-            Path(directory) / "tool-artifacts", asyncio.Event(), services={"skill_scope": scope})
+            directory / "tool-artifacts", asyncio.Event(), services={"skill_scope": scope})
         packages = []
         for item in catalog:
             skill = skills[item["name"]]
@@ -211,7 +214,7 @@ async def validate(output: Path, report: Path, *, browser=False):
         make_pdf(pdf)
         # The offline cross-platform fixture generates this single PDF itself.
         # Explicit host authorization never depends on an MXC availability probe.
-        context.services["sandbox"] = SandboxPolicy("danger-full-access", True, Path(directory), (output,))
+        context.services["sandbox"] = SandboxPolicy("danger-full-access", True, directory, (output,))
         supervisor = ProcessSupervisor()
         try:
             text = await DocumentTool(supervisor, "pdf").execute({"path": "source.pdf"}, context)

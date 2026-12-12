@@ -14,6 +14,7 @@ import pytest
 
 from aster.sandbox.launch import _allowed_git_config, prepare_launch
 from aster.sandbox.native import native_probe
+from aster.sandbox.paths import local_path
 from aster.sandbox.policy import SandboxPolicy
 
 pytestmark = [pytest.mark.windows, pytest.mark.skipif(os.name != "nt", reason="Windows launch policy")]
@@ -26,6 +27,66 @@ def policy(tmp_path):
     root = tmp_path / "project with spaces 工作区"
     root.mkdir()
     return SandboxPolicy("workspace-write", False, data, (root,))
+
+
+def _short_directory(directory):
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetShortPathNameW(str(directory), buffer, len(buffer))
+    if not 0 < length < len(buffer) or Path(buffer.value) == directory:
+        pytest.skip("This temporary volume does not provide Windows 8.3 names")
+    assert os.path.samestat(Path(buffer.value).lstat(), directory.lstat())
+    return Path(buffer.value)
+
+
+def test_short_system_temp_expands_only_for_the_private_scratch_directory(policy, tmp_path, monkeypatch):
+    profile = tmp_path / "runneradmin test profile"
+    temp_root = profile / "AppData/Local/Temp"
+    temp_root.mkdir(parents=True)
+    alias = _short_directory(profile) / "AppData/Local/Temp"
+    monkeypatch.setattr("aster.sandbox.launch.tempfile.gettempdir", lambda: str(alias))
+    with pytest.raises(PermissionError, match="aliases"):
+        local_path(alias)
+    with prepare_launch(policy, ["cmd"], policy.roots[0], {}, 2) as request:
+        env = dict(line.split("=", 1) for line in request["process"]["env"])
+        generated = Path(env["TEMP"])
+        assert generated.is_dir() and generated.parent == temp_root
+        assert generated == Path(env["TMP"]) == Path(env["TMPDIR"])
+        assert set(request["filesystem"]["readwritePaths"]) == {str(policy.roots[0]), str(generated)}
+    assert not generated.exists()
+    with pytest.raises(PermissionError, match="aliases"):
+        local_path(alias)
+
+
+@pytest.mark.parametrize("scope", ["project", "state"])
+def test_short_system_temp_cannot_mask_overlap_with_a_protected_scope(policy, monkeypatch, scope):
+    parent = (policy.roots[0] if scope == "project" else policy.data_dir) / "temporary scratch directory"
+    parent.mkdir()
+    alias = _short_directory(parent)
+    monkeypatch.setattr("aster.sandbox.launch.tempfile.gettempdir", lambda: str(alias))
+    with pytest.raises(PermissionError, match="overlaps"), prepare_launch(policy, ["cmd"], policy.roots[0], {}, 2):
+        pytest.fail("Short temporary path hid a protected scope")
+    assert not list(parent.iterdir())
+
+
+def test_short_system_temp_rejects_junction_before_expansion(policy, tmp_path, monkeypatch):
+    import _winapi
+
+    profile = tmp_path / "runneradmin test profile"
+    profile.mkdir()
+    alias = _short_directory(profile) / "temp"
+    target = tmp_path / "unrelated"
+    target.mkdir()
+    junction = profile / "temp"
+    _winapi.CreateJunction(str(target), str(junction))
+    try:
+        monkeypatch.setattr("aster.sandbox.launch.tempfile.gettempdir", lambda: str(alias))
+        with pytest.raises(PermissionError, match="reparse"), prepare_launch(policy, ["cmd"], policy.roots[0], {}, 2):
+            pytest.fail("A temporary junction was accepted")
+        assert not list(target.iterdir())
+    finally:
+        junction.rmdir()
 
 
 def test_request_uses_only_explicit_environment_and_isolated_temporary_files(policy, monkeypatch):

@@ -1,7 +1,11 @@
 """Real installed helpers/native tool artifacts, with honest offline boundaries."""
 import importlib.util
 import json
+import os
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -36,6 +40,32 @@ async def test_eight_installed_workflows_produce_consumable_native_outputs(tmp_p
     assert "Source SHA256:" in (output / "reading-notes.md").read_text(encoding="utf-8")
     assert json.loads(report.read_text())["native_outputs"] == result["native_outputs"]
     assert not (output / "credentials.yaml").exists() and not (output / "runtime.db").exists()
+
+
+@pytest.mark.asyncio
+async def test_render_accepts_an_alias_for_the_validators_own_temporary_directory(tmp_path):
+    @contextmanager
+    def aliased_directory(**kwargs):
+        with tempfile.TemporaryDirectory(**kwargs) as created:
+            root = Path(created).resolve(strict=True)
+            if os.name == "nt":
+                import ctypes
+                short = ctypes.create_unicode_buffer(32768)
+                size = ctypes.windll.kernel32.GetShortPathNameW(str(root), short, len(short))
+                if 0 < size < len(short) and Path(short.value) != root:
+                    yield short.value
+                    return
+            # Hosts with short names disabled still exercise the parser's
+            # canonical-path requirement without modifying process-wide TEMP.
+            child = root / "child"
+            child.mkdir()
+            yield str(child / "..")
+
+    module = validator()
+    module.tempfile = SimpleNamespace(TemporaryDirectory=aliased_directory)
+    result = await module.validate(tmp_path / "outputs", tmp_path / "report.json")
+    assert result["native_outputs"]["source-page-1.jpg"]["bytes"] > 0
+    assert len(result["packages"]) == 8 and result["paid_calls"] == 0
 
 
 @pytest.mark.asyncio

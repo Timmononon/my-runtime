@@ -5,6 +5,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from functools import lru_cache
 from itertools import pairwise
 from pathlib import Path, PureWindowsPath
@@ -39,7 +40,7 @@ def validate_name(raw: str) -> None:
             raise PermissionError("Sandbox rejects ambiguous or reserved Windows paths")
 
 
-def local_path(path: Path, *, must_exist: bool = True) -> Path:
+def _check_local_components(path: Path, *, must_exist: bool) -> None:
     """Check the named object and every ancestor before following any links."""
     validate_name(str(path))
     if not path.is_absolute() or path == path.parent:
@@ -61,9 +62,34 @@ def local_path(path: Path, *, must_exist: bool = True) -> Path:
                 or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 or not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink > 1)):
             raise PermissionError("Sandbox paths cannot contain links, reparse points or special files")
+
+
+def local_path(path: Path, *, must_exist: bool = True) -> Path:
+    """Ordinary path inputs must already be canonical, including every supplied grant."""
+    _check_local_components(path, must_exist=must_exist)
     if path.resolve(strict=must_exist) != path:
         raise PermissionError("Sandbox paths cannot use filesystem aliases")
     return path
+
+
+def temporary_parent() -> Path:
+    """Windows can supply a short profile name in the host's temporary directory."""
+    raw = Path(tempfile.gettempdir())
+    if os.name != "nt" or "~" not in str(raw):
+        return local_path(raw)
+    # Expand only the system-selected scratch parent. Check the original
+    # components first so a junction cannot be normalized into a valid grant.
+    import ctypes
+    _check_local_components(raw, must_exist=True)
+    original = raw.lstat()
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = ctypes.windll.kernel32.GetLongPathNameW(str(raw), buffer, len(buffer))
+    if not 0 < length < len(buffer):
+        raise PermissionError("Cannot verify the Windows temporary directory")
+    parent = local_path(Path(buffer.value))
+    if not stat.S_ISDIR(original.st_mode) or not os.path.samestat(original, parent.lstat()):
+        raise PermissionError("The Windows temporary directory changed")
+    return parent
 
 
 def _protected(parts: tuple[str, ...], *, write: bool) -> bool:

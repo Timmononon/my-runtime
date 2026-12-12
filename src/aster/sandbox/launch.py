@@ -14,7 +14,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from aster.sandbox.parser import ParserPolicy
-from aster.sandbox.paths import filesystem_rules, local_path, validate_name, workspace_path
+from aster.sandbox.paths import filesystem_rules, local_path, temporary_parent, validate_name, workspace_path
 from aster.sandbox.policy import SandboxPolicy
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{0,127}")
@@ -280,7 +280,7 @@ def prepare_launch(sandbox: SandboxPolicy, argv: list[str], cwd: Path, env: dict
         if any(folder.is_relative_to(blocked) for blocked in rules["deniedPaths"]):
             raise PermissionError("A trusted tool installation overlaps a protected directory")
     rules["readonlyPaths"] = sorted(set(rules["readonlyPaths"]) | set(map(str, reads)))
-    parent = local_path(Path(tempfile.gettempdir()))
+    parent = temporary_parent()
     if any(parent.is_relative_to(root) for root in (*sandbox.roots, sandbox.data_dir)):
         raise PermissionError("The command temporary directory overlaps the workspace or Aster data")
     with ExitStack() as stack:

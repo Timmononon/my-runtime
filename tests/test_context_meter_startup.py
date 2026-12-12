@@ -37,7 +37,10 @@ async def test_context_meter_during_initial_management_read(workbench_server, sw
             await expect(panel).to_contain_text("暂无完整统计")
             if switch:
                 await model.click()
-                await page.get_by_role("button", name="offline-alternative", exact=True).click()
+                await expect(panel).to_have_count(0)
+                alternative = page.get_by_role("button", name="offline-alternative", exact=True)
+                await alternative.hover()
+                await alternative.click()
                 await expect(model).to_contain_text("offline-alternative")
                 await expect(panel).to_have_count(0)
                 await meter.click()
@@ -55,3 +58,50 @@ async def test_context_meter_during_initial_management_read(workbench_server, sw
         finally:
             resume.set()
             await page.unroute("**/management", hold_management)
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize("width", [1440, 390])
+async def test_meter_and_composer_menus_switch_without_overlapping(workbench_server, width):
+    async with workbench(workbench_server, narrow=width == 390) as (page, api):
+        assert page.viewport_size["width"] == width
+        meter = page.get_by_role("button", name="上下文使用情况，暂无完整统计", exact=True)
+        panel = page.get_by_role("dialog", name="上下文已用", exact=True)
+        await expect(page.locator(".model-picker")).to_contain_text("deepseek-flash")
+        for name, title, choice in (("选择模型", "模型选择", "deepseek-flash"),
+                                    ("选择推理强度", "推理强度选择", "低"),
+                                    ("更多输入选项", "输入选项", "子智能体")):
+            trigger = page.get_by_role("button", name=name, exact=True)
+            menu = page.get_by_role("dialog", name=title, exact=True)
+            await meter.click()
+            await expect(panel).to_be_visible()
+            await trigger.hover()
+            await trigger.click()
+            # The previous popup must be gone before the user picks anything.
+            await expect(panel).to_have_count(0)
+            option = menu.get_by_role("button", name=choice, exact=True)
+            await option.hover()
+            await option.click()
+            await expect(menu).to_have_count(0)
+            if choice == "子智能体":
+                previous = page.get_by_role("dialog", name="子智能体模式", exact=True)
+                await previous.get_by_role("button", name="只读审查", exact=True).hover()
+            else:
+                await trigger.click()
+                previous = menu
+            await expect(previous).to_be_visible()
+            await meter.hover()
+            await meter.click()
+            await expect(previous).to_have_count(0)
+            await expect(panel).to_be_visible()
+
+            # A keyboard user can move directly from the meter to the next
+            # trigger. Escape still restores the matching trigger's focus.
+            await trigger.press("Enter")
+            await expect(panel).to_have_count(0)
+            await expect(menu).to_be_visible()
+            await expect(menu.get_by_role("button").first).to_be_focused()
+            await page.keyboard.press("Escape")
+            await expect(menu).to_have_count(0)
+            await expect(trigger).to_be_focused()
+        assert (await api.get("/sessions")).json()["sessions"] == []
