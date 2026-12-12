@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Icon } from "./icons";
 import PendingCard from "./PendingCard";
+import PeerMessages, { batchCount } from "./PeerMessages";
 import { taskLabel } from "./taskTypes";
 import type {
   Pending,
@@ -30,19 +31,24 @@ export function SubagentChoices({
   mode,
   choose,
   workflows = false,
+  workflowsV3 = false,
 }: {
   mode: SubagentMode;
   choose: (mode: SubagentMode) => void;
   workflows?: boolean;
+  workflowsV3?: boolean;
 }) {
   return (
     <>
       <div className="popup-heading">
         子智能体 · 仅本轮
-        <span>最多分配 4 个子任务，会额外消耗模型用量。</span>
+        <span>
+          {workflowsV3 ? "每批 1–4 项，可在同一工单追加。" : "最多分配 4 个子任务。"}
+          分工会额外消耗模型用量。
+        </span>
       </div>
       {(["review", "work", "auto", "off"] as const)
-        .filter((v) => workflows || v !== "auto")
+        .filter((v) => workflowsV3 || workflows || v !== "auto")
         .map((value) => (
           <button
             type="button"
@@ -64,7 +70,11 @@ export function SubagentChoices({
             <span>
               {subagentLabels[value]}
               {value === "auto" && (
-                <small>由主智能体决定直接完成或委派只读审查</small>
+                <small>
+                  {workflowsV3
+                    ? "直接完成或提议分工，默认只读，执行仍受权限与审批限制"
+                    : "由主智能体决定直接完成或委派只读审查"}
+                </small>
               )}
               {value === "review" && <small>子智能体仅可读取和核对资料</small>}
               {value === "work" && (
@@ -179,6 +189,7 @@ export function SubagentProgress({
     live,
     JSON.stringify([
       ticket.state,
+      ticket.batch_count,
       ...ticket.workers.map((w) => [
         w.run_id,
         w.state,
@@ -187,6 +198,7 @@ export function SubagentProgress({
     ]),
   );
   const { detail, reload } = history ?? current;
+  const batches = batchCount(ticket);
   const completed = ticket.workers.filter(
     (w) => w.state === "completed",
   ).length;
@@ -200,6 +212,7 @@ export function SubagentProgress({
       <header>
         <Icon name="branch" size={17} />
         <strong>子智能体</strong>
+        {batches > 1 && <span>共 {batches} 批</span>}
         <span role="status">
           {taskLabel(ticket.state)} · {completed}/{ticket.workers.length}
         </span>
@@ -223,6 +236,7 @@ export function SubagentProgress({
       {ticket.attention && (
         <p className="subagent-notice">{ticket.attention}</p>
       )}
+      <PeerMessages ticket={ticket} />
       <ul>
         {ticket.workers.map((worker) => {
           const extra = detail?.workers.find(
@@ -236,6 +250,7 @@ export function SubagentProgress({
               <div className="subagent-row">
                 <span>{worker.role === "reader" ? "只读" : "执行"}</span>
                 <bdi>
+                  {batches > 1 && worker.batch && <small>第 {worker.batch} 批 · </small>}
                   {worker.title}
                   {extra?.profile && (
                     <small> · {extra.profile_name || extra.profile}</small>

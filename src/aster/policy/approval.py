@@ -133,16 +133,25 @@ class ApprovalBroker(PendingBroker):
             if not Draft202012Validator(schema).is_valid(plan):
                 raise ValueError("Invalid subagent plan")
             options = payload.get("subagent_options", {})
-            validate_write_targets(plan["workers"], payload["snapshot"]["cwd"],
+            previous = self.store._task_service.subagent_ticket(run["id"])
+            prior = previous["workers"] if previous else []
+            if (previous and (previous["state"] != "completed" or previous["cancel_requested"]
+                              or previous["batch_count"] + 1 != proposal.get("batch"))):
+                raise StateError("The preceding assignments changed while awaiting approval")
+            validate_write_targets([*prior, *plan["workers"]], payload["snapshot"]["cwd"],
                                    sandbox=payload["snapshot"].get("sandbox"))
             if options.get("followup") and len(plan["workers"]) != 1:
                 raise ValueError("A targeted follow-up accepts one assignment")
-            if len(plan["workers"]) + int(options.get("verify", False)) > self.store._task_service.settings()["max_workers"]:
+            remaining = self.store._task_service.settings()["max_workers"] - len(prior)
+            if len(plan["workers"]) + int(options.get("verify", False)) > min(
+                    remaining, proposal.get("remaining_workers", remaining)):
                 raise ValueError("Too many workers. Reserve a slot for any independent verification.")
             for worker in plan["workers"]:
                 profile = worker.get("profile")
                 if (type(worker.get("weight", 1)) is not int
-                        or profile and profile not in options.get("profiles", ())
+                        or profile and (profile not in options.get("profiles", ())
+                                        or options["profile_snapshots"][profile]["role"] == "reader"
+                                        and worker.get("role") == "worker")
                         or worker.get("required_writes") and worker.get("role") != "worker"
                         or any(a not in options.get("share_attachments", ()) for a in worker.get("attachments", ()))):
                     raise ValueError("The edited plan exceeds the selected scope")

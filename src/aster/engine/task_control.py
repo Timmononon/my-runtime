@@ -182,7 +182,7 @@ class TaskController:
         self._refs, self._tool_names, self._secrets = {}, set(), set()
         self._tools_hash, self._added, self._removed = "", [], []
 
-    def request(self, messages, tools):
+    def request(self, messages, tools, *, peer_observations=""):
         evidence, refs = [], {}
         for message in messages:
             public = {"role": message.role, "content": message.content,
@@ -211,6 +211,9 @@ class TaskController:
                    "tools_hash": self._tools_hash, "added_tools": self._added, "removed_tools": self._removed,
                    "schema_changed": bool(self.current_state) and previous.get("tools_hash") != self._tools_hash,
                    "previous_state_unverified": _redact(previous, self._secrets)}
+        if peer_observations:
+            # A peer cannot supply an authoritative user/tool parameter ref.
+            payload["untrusted_peer_observations"] = peer_observations
         return [Message("user", _canonical(payload))]
 
     def accept(self, turn):

@@ -24,6 +24,7 @@ export interface TaskSettings {
 }
 export interface TaskWorker {
   id: string;
+  batch?: number;
   title: string;
   goal: string;
   agent_id: string;
@@ -51,6 +52,14 @@ export interface TaskTicket {
   attention: string | null;
   policy_revision: number;
   workers: TaskWorker[];
+  batch_count?: number;
+  peer_messages?: {
+    id: string;
+    from_worker_id: string;
+    to_worker_id: string;
+    text: string;
+    created_at: number;
+  }[];
   can_retry?: boolean;
   can_cancel?: boolean;
   can_add_input?: boolean;

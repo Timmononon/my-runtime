@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import time
+from itertools import groupby
 
 from jsonschema import Draft202012Validator
 
 from aster.domain import ToolResult
 from aster.state.store import TERMINAL, StateError, dumps
 from aster.tasks.evidence import handoff, safe_text
+from aster.tools.peer_messages import PEER_TOOL
 
 SUBAGENT_MODES = ("review", "work", "auto")
 _LOCAL_READS = frozenset({
@@ -19,6 +21,13 @@ _LOCAL_READS = frozenset({
 _MANAGEMENT = ("task_", "session_", "schedule_", "memory_", "skill_package_")
 
 
+def subagent_roles(mode):
+    """Keep the runtime, model schema and attended approval views in agreement."""
+    if mode in ("auto", "work"):
+        return ["reader", "worker"]
+    return ["reader"] if mode == "review" else []
+
+
 def narrow_subagent(settings, role):
     """Intersect the frozen dispatcher/Skill ceiling with the assigned role."""
     permissions = settings["permissions"]
@@ -26,7 +35,7 @@ def narrow_subagent(settings, role):
     if role == "reader":
         if settings.get("hooks"):
             raise StateError("Reader subagents cannot run executable hooks")
-        allowed &= _LOCAL_READS
+        allowed &= _LOCAL_READS | {PEER_TOOL}
         settings["mcp_servers"] = []
     else:
         allowed = {name for name in allowed if not name.startswith(_MANAGEMENT)}
@@ -34,7 +43,7 @@ def narrow_subagent(settings, role):
     permissions["auto_approve_tools"] = sorted(allowed & set(permissions.get("auto_approve_tools", [])))
 
 
-def reserve_synthesis_budget(store, parent_run_id, runtime, count):
+def reserve_synthesis_budget(store, parent_run_id, runtime, count, prior=()):
     """The parent already paid for its dispatch turn. Retain one synthesis turn."""
     budget = store.run_budget(parent_run_id)
     if not budget or budget["deadline_at"] <= time.time():
@@ -48,13 +57,27 @@ def reserve_synthesis_budget(store, parent_run_id, runtime, count):
                    for key in ("input_tokens", "output_tokens") if row.get(key) is not None)
     runtime["max_total_tokens"] = (runtime["max_total_tokens"] - observed) * 2 // 3
     runtime["deadline_seconds"] = min(runtime["deadline_seconds"], budget["deadline_at"] - time.time())
-    if any(runtime[key] < count for key in
-           ("max_model_requests", "max_iterations", "max_tool_calls", "max_total_tokens")):
+    # The atomic ledger charges all batches against this ceiling. Only the
+    # unspent portion may be divided into new protected shares.
+    remaining = {key: runtime[key] for key in
+                 ("max_model_requests", "max_iterations", "max_tool_calls", "max_total_tokens")}
+    for worker in prior:
+        rid = worker["run_id"]
+        paid = store.run_budget(rid)
+        usage = store.usage(rid)
+        if not paid or len(usage) != paid["model_requests"]:
+            raise StateError("Missing prior subagent charges")
+        for field in ("model_requests", "iterations", "tool_calls"):
+            remaining["max_" + field] -= paid[field]
+        remaining["max_total_tokens"] -= sum((row.get("input_tokens") or 0) + (row.get("output_tokens") or 0)
+                                             for row in usage)
+    if min(remaining.values()) < count:
         raise StateError("Insufficient remaining parent budget for subagents and final synthesis")
+    return remaining
 
 
 class SubagentTasks:
-    """TaskService methods specific to one attended, owner-bound batch."""
+    """TaskService methods specific to one attended, owner-bound ticket."""
 
     def subagent_effects_pending(self, session_ids):
         # A live sibling may be writing. Only lost owners and unknown outcomes
@@ -111,22 +134,63 @@ class SubagentTasks:
         allowance = [spec.name for spec in registry.specs() if scope.check_tool(spec.name)
                      and spec.name not in engine.policy.denied_tools
                      and (spec.name not in _LOCAL_READS or spec.risk == "read")]
+        # The private peer tool is registered only inside a supervised group.
+        # _prepare still intersects this with both source permission lists.
+        if (len(arguments["workers"]) > 1 and scope.check_tool(PEER_TOOL)
+                and PEER_TOOL not in engine.policy.denied_tools):
+            allowance.append(PEER_TOOL)
         request_id = "tool:" + eid
+        owner = context.services.get("subagent_run")
+        previous = self.subagent_ticket(rid)
+        if previous:
+            if (not owner or not owner.can_extend or owner.run_id != rid or not owner.ticket
+                    or previous["state"] != "completed" or previous["cancel_requested"]
+                    or previous["id"] != owner.ticket["id"] or previous["revision"] != owner.ticket["revision"]
+                    or previous["batch_count"] != owner.ticket["batch_count"]
+                    or self.store.get_run(rid)["resume_attempts"] or self._subagent_owner(rid) is not engine):
+                raise StateError("Only the original supervisor may extend its completed assignments")
+            self.guard_subagent_parent(rid, delegation=(rid, eid))
         item = self._prepare(sid, arguments["title"], arguments["goal"], arguments["workers"],
-                             request_id, rid, False, origin="subagent", tool_allowance=allowance, untrusted_goal=True)
+                             request_id, rid, False, origin="subagent", tool_allowance=allowance,
+                             untrusted_goal=True, previous=previous)
         with self.store.transaction() as db:
-            if db.execute("SELECT 1 FROM local_task_tickets WHERE "
-                          "(origin='subagent' AND parent_run_id=?) OR (source_session_id=? AND request_id=?)",
-                          (rid, sid, request_id)).fetchone():
-                raise StateError("This turn already delegated a batch or the request identity is in use")
             if context.cancel.is_set() or self._subagent_owner(rid, original=False) is not engine:
                 raise StateError("Subagent delegation was cancelled")
-            self._insert(db, item)
+            if previous:
+                self._extend_ticket(db, item, previous, eid)
+            else:
+                if self._subagent_row(rid) or db.execute(
+                        "SELECT 1 FROM local_task_tickets WHERE source_session_id=? AND request_id=?",
+                        (sid, request_id)).fetchone():
+                    raise StateError("This turn already delegated a batch or the request identity is in use")
+                self._insert(db, item)
         self._subagent_owners[rid] = engine
         return item["id"]
 
-    def _subagent_execution(self, ticket):
-        """A request ID alone is not evidence that this parent made this assignment."""
+    def _extend_ticket(self, db, item, previous, eid):
+        tid, rid, sid = item["id"], item["parent_run_id"], item["source_session_id"]
+        offset = len(previous["workers"])
+        limits = self._limits()
+        self.store._require_session_writable(db, sid)
+        open_count = db.execute("SELECT COUNT(*) FROM local_task_tickets WHERE id<>? "
+                                "AND state NOT IN ('completed','failed','cancelled')", (tid,)).fetchone()[0]
+        if (open_count >= limits["max_open_tickets"] or offset + len(item["workers"]) > limits["max_workers_per_ticket"]
+                or self.store.has_unresolved(sid, include_live_dispatches=False)
+                or self.store.run_budget(rid)["deadline_at"] <= time.time()):
+            raise StateError("The supervisor cannot admit further assignments")
+        if not db.execute(
+            "UPDATE local_task_tickets SET state='queued',attention=NULL,revision=revision+1,updated_at=? "
+            "WHERE id=? AND parent_run_id=? AND origin='subagent' AND revision=? AND cancel_requested=0 "
+            "AND (SELECT COUNT(*) FROM local_task_workers WHERE ticket_id=?)=? "
+            "AND NOT EXISTS (SELECT 1 FROM subagent_stops WHERE ticket_id=?)",
+            (item["updated_at"], tid, rid, previous["revision"], tid, offset, tid)).rowcount:
+            raise StateError("The ticket changed before the additional batch was accepted")
+        self._insert_workers(db, item, offset=offset)
+        self.store._event(db, sid, rid, "task.extended", {"ticket_id": tid, "batch": previous["batch_count"] + 1,
+                          "workers": len(item["workers"]), "execution_id": eid})
+
+    def _subagent_executions(self, ticket):
+        """Resolve each batch to its own intent, including pre-batch-format tickets."""
         rid = ticket["parent_run_id"]
         run, payload = self.store.get_run(rid), self.store.run_request(rid)
         request = ticket["request_id"] or ""
@@ -135,29 +199,51 @@ class SubagentTasks:
                 or payload.get("unattended") is not False or "automation_selection_mode" in payload
                 or payload.get("kind") or payload["snapshot"].get("_local_task")):
             raise StateError("Invalid subagent supervisor binding")
-        try:
-            entry = self.store.tool_execution(request[5:])
-        except KeyError:
-            raise StateError("Missing subagent execution receipt") from None
-        if (entry["run_id"] != rid or entry["session_id"] != run["session_id"]
-                or entry["tool_name"] != "task_delegate" or entry["risk"] != "execute" or entry["replay_safe"]):
-            raise StateError("Invalid subagent execution binding")
-        return entry
+        with self.store._lock:
+            rows = self.store.connection.execute(
+                "SELECT position,json_extract(snapshot_json,'$.snapshot._local_task.batch') AS batch,"
+                "json_extract(snapshot_json,'$.snapshot._local_task.delegation_id') AS eid "
+                "FROM local_task_workers WHERE ticket_id=? ORDER BY position", (ticket["id"],)).fetchall()
+        verify = int(payload.get("subagent_options", {}).get("verify", False))
+        entries = []
+        for number, ((batch, eid), members) in enumerate(groupby(rows, lambda r: (r["batch"], r["eid"])), 1):
+            if batch is None and eid is None and number == 1:
+                batch, eid = 1, request[5:]  # Original single-batch snapshot.
+            if (batch != number or not eid or number == 1 and eid != request[5:]
+                    or any(entry["id"] == eid for entry in entries)):
+                raise StateError("Invalid subagent execution receipt sequence")
+            try:
+                entry = self.store.tool_execution(eid)
+            except KeyError:
+                raise StateError("Missing subagent execution receipt") from None
+            assigned = len(entry["arguments"].get("workers", []))
+            if (entry["run_id"] != rid or entry["session_id"] != run["session_id"]
+                    or entry["tool_name"] != "task_delegate" or entry["risk"] != "execute" or entry["replay_safe"]
+                    or not 1 <= assigned <= 4 or len(list(members)) != assigned + verify):
+                raise StateError("Invalid subagent execution binding")
+            if entries and entries[-1]["state"] != "checkpointed":
+                raise StateError("A prior batch has no committed checkpoint")
+            entries.append(entry)
+        if not entries:
+            raise StateError("Missing subagent assignments")
+        return entries
 
     def _subagent_receipt(self, ticket):
-        entry = self._subagent_execution(ticket)
-        if entry["state"] in {"committed", "checkpointed"}:
-            result = entry.get("result") or {}
-            if (result.get("is_error") is not False or result.get("outcome") != "known"
-                    or result.get("data") != {"ticket_id": ticket["id"]}):
-                raise StateError("The delegation receipt does not match the subagent ticket")
-        return entry
+        entries = self._subagent_executions(ticket)
+        for entry in entries:
+            if entry["state"] in {"committed", "checkpointed"}:
+                result = entry.get("result") or {}
+                if (result.get("is_error") is not False or result.get("outcome") != "known"
+                        or result.get("data") != {"ticket_id": ticket["id"]}):
+                    raise StateError("The delegation receipt does not match the subagent ticket")
+        return entries[-1]
 
     def _interrupted_history(self, ticket):
         """A human conclusion can explain a cancelled admission, never authorize a join."""
         if not ticket["cancel_requested"] or ticket["state"] != "cancelled":
             return False
-        entry = self._subagent_execution(ticket)
+        entries = self._subagent_executions(ticket)
+        entry = entries[-1]
         rid, sid = entry["run_id"], entry["session_id"]
         result = entry.get("result") or {}
         if (entry["state"] != "committed" or result.get("outcome") != "known" or result.get("data") != {}
@@ -167,15 +253,17 @@ class SubagentTasks:
             db = self.store.connection
             workers = db.execute(
                 "SELECT w.*,s.id IS NULL AS removed,EXISTS(SELECT 1 FROM runs r WHERE r.session_id=w.session_id) AS started "
-                "FROM local_task_workers w LEFT JOIN sessions s ON s.id=w.session_id WHERE w.ticket_id=?",
-                (ticket["id"],)).fetchall()
+                "FROM local_task_workers w LEFT JOIN sessions s ON s.id=w.session_id WHERE w.ticket_id=? "
+                "AND COALESCE(json_extract(w.snapshot_json,'$.snapshot._local_task.batch'),1)=?",
+                (ticket["id"], len(entries))).fetchall()
             proof = db.execute(
                 "SELECT payload_json FROM events WHERE run_id=? AND session_id=? AND type='tool.reconciled' "
                 "AND json_extract(payload_json,'$.execution_id')=?", (rid, sid, entry["id"])).fetchall()
             created = db.execute(
-                "SELECT 1 FROM events WHERE run_id=? AND session_id=? AND type='task.created' "
+                "SELECT 1 FROM events WHERE run_id=? AND session_id=? "
+                "AND ((type='task.created' AND ?=1) OR (type='task.extended' AND json_extract(payload_json,'$.execution_id')=?)) "
                 "AND json_extract(payload_json,'$.ticket_id')=? AND json_extract(payload_json,'$.workers')=?",
-                (rid, sid, ticket["id"], len(workers))).fetchone()
+                (rid, sid, len(entries), entry["id"], ticket["id"], len(workers))).fetchone()
         if not created or not workers or len(proof) != 1:
             return False
         for row in workers:
@@ -205,10 +293,10 @@ class SubagentTasks:
                 raise
         return self.get_ticket(ticket["id"])
 
-    def _verification_input(self, ticket_id):
+    def _verification_input(self, ticket_id, batch=1):
         """Only a settled first stage can contribute evidence to the independent reader."""
         ticket = self.get_ticket(ticket_id)
-        workers = [w for w in ticket["workers"] if not w.get("is_verifier")]
+        workers = [w for w in ticket["workers"] if not w.get("is_verifier") and w.get("batch", 1) == batch]
         if (ticket["cancel_requested"] or ticket["state"] == "needs_reconciliation"
                 or not workers or any(w["state"] in {"cancelled", "needs_reconciliation"} for w in workers)):
             return ""
@@ -228,14 +316,11 @@ class SubagentTasks:
             receipt = self._subagent_receipt(ticket)
             if receipt["state"] not in {"committed", "checkpointed"}:
                 return None
-            verify = self.store.run_request(parent_run_id).get("subagent_options", {}).get("verify", False)
-            count = len(receipt["arguments"]["workers"]) + int(verify)
             rows = self.store.connection.execute(
                 "SELECT w.id,w.session_id,w.run_id,r.request_id FROM local_task_workers w "
                 "LEFT JOIN runs r ON r.id=w.run_id AND r.session_id=w.session_id WHERE w.ticket_id=?",
                 (ticket["id"],)).fetchall()
-            if not 1 <= count <= 4 + int(verify) or len(rows) != count:
-                raise StateError("Invalid number of assigned subagents")
+            count = len(rows)  # Each batch size was verified against its own intent above.
             children = set()
             for row in rows:
                 if not row["run_id"] or not row["request_id"]:
@@ -248,7 +333,7 @@ class SubagentTasks:
                 children.add(row["run_id"])
             return count, sorted(children)
 
-    def guard_subagent_parent(self, parent_run_id):
+    def guard_subagent_parent(self, parent_run_id, *, delegation=None):
         """Recheck authority at join, including an explicit recovery of a settled batch."""
         ticket = self._subagent_row(parent_run_id)
         if ticket is None or self._subagent_receipt(ticket)["state"] != "checkpointed":
@@ -257,12 +342,12 @@ class SubagentTasks:
         finished = bool(workers) and all(
             self._public_worker(worker)["state"] in {"completed", "failed", "cancelled"} for worker in workers)
         self._subagent_owner(parent_run_id, original=not finished)
-        if not workers or self.store.has_unresolved(ticket["source_session_id"]):
+        if not workers or self.store.has_unresolved(ticket["source_session_id"], include_live_dispatches=delegation is None):
             raise StateError("Subagent effects require reconciliation")
         binding = self.worker_binding(workers[0]["session_id"])
         if not binding or binding.get("retired") or binding.get("parent_run_id") != parent_run_id:
             raise StateError("Subagent ownership changed")
-        self._check_source_authority(binding)
+        self._check_source_authority(binding, delegation=delegation)
         for worker in workers:
             bound = self.worker_binding(worker["session_id"])
             if not bound or bound.get("retired") or bound["parent_run_id"] != parent_run_id:

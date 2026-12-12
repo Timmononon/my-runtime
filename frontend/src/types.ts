@@ -136,11 +136,12 @@ export type AssignmentChoices = {
 };
 export type SubagentTicket = Pick<
   TaskTicket,
-  "id" | "source_session_id" | "parent_run_id" | "title" | "state" | "attention"
+  "id" | "source_session_id" | "parent_run_id" | "title" | "state" | "attention" |
+  "batch_count" | "peer_messages"
 > & {
   workers: Pick<
     TaskWorker,
-    "id" | "title" | "role" | "state" | "session_id" | "run_id" | "pending_requests"
+    "id" | "title" | "role" | "state" | "session_id" | "run_id" | "pending_requests" | "batch"
   >[];
 };
 export interface Run {
@@ -187,6 +188,9 @@ export interface Pending {
   payload: {
     editable?: boolean;
     subagent_mode?: SubagentMode;
+    batch?: number;
+    remaining_workers?: number;
+    verify?: boolean;
     tool_name?: string;
     sandbox?: CommandSandbox;
     arguments?: Record<string, unknown>;

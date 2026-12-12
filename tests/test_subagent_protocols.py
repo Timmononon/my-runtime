@@ -51,7 +51,9 @@ async def test_join_uses_original_tool_exchange_without_copying_parent_history(t
             assert private in json.dumps(first) and private not in json.dumps([left, right])
             assert {body[field][-1]["content"] for body in (left, right)} == set(evidence)
             assert all("task_delegate" not in json.dumps(body.get("tools", [])) for body in (left, right))
-            assert final.get("tools", []) == [] and "_aster_provider" not in json.dumps(final)
+            allowed, = final["tools"]
+            assert (allowed["function"] if chat else allowed)["name"] == "task_delegate"
+            assert "_aster_provider" not in json.dumps(final)
             call, output = final[field][-2:]
             if chat:
                 assert call["tool_calls"][0]["id"] == output["tool_call_id"] == "batch" and output["role"] == "tool"

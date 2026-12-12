@@ -12,6 +12,11 @@ import type {
 } from "./types";
 
 export const SUBAGENT_WORKFLOWS = "subagent_workflows_v2";
+export const SUBAGENT_WORKFLOWS_V3 = "subagent_workflows_v3";
+
+export function canAssignWorker(mode: SubagentMode, workflowsV3 = false) {
+  return mode === "work" || (mode === "auto" && workflowsV3);
+}
 export type DraftOptions = SubagentOptions & {
   targetTitle?: string;
   sandboxMode?: TurnSandbox;
@@ -67,6 +72,7 @@ export function toggleItem(list: string[] | undefined, item: string) {
 
 export function TurnSettings({
   mode,
+  workflowsV3,
   value,
   files,
   sandbox,
@@ -74,6 +80,7 @@ export function TurnSettings({
   onClose,
 }: {
   mode: SubagentMode;
+  workflowsV3?: boolean;
   value: DraftOptions;
   files: Artifact[];
   sandbox?: CommandSandbox;
@@ -84,7 +91,7 @@ export function TurnSettings({
   const { data, error, reload } = useProfiles();
   const roles =
     data?.profiles.filter(
-      (item) => mode === "work" || item.role === "reader",
+      (item) => canAssignWorker(mode, workflowsV3) || item.role === "reader",
     ) ?? [];
   const invalid = draft.profiles?.some(
     (id) => !roles.some((role) => role.id === id),
@@ -99,6 +106,11 @@ export function TurnSettings({
         仅应用到本次发送。沿用当前对话的提供商、权限和审批要求。
       </p>
       {draft.followup && <p>跟进目标 · {draft.targetTitle}</p>}
+      {mode === "auto" && workflowsV3 && (
+        <p className="fine-print">
+          主智能体可直接完成或提议分工。子任务默认只读，可提议执行，仍受沙箱与审批限制。
+        </p>
+      )}
       {sandbox && (
         <label className="field">
           本轮沙箱上限
@@ -133,7 +145,7 @@ export function TurnSettings({
             }
           />
           <span>
-            先编辑分工<small>开始前核对分工，可以修改目标和预算权重。</small>
+            先编辑分工<small>{workflowsV3 ? "每批开始前" : "开始前"}核对分工，可以修改目标和预算权重。</small>
           </span>
         </label>
         <label>
@@ -144,7 +156,7 @@ export function TurnSettings({
           />
           <span>
             独立复核
-            <small>分工完成后再由一名只读审核员核查，额外消耗本轮预算。</small>
+            <small>{workflowsV3 ? "每批增加一名只读审核员，占用工单名额和本轮预算。" : "分工完成后再由一名只读审核员核查，额外消耗本轮预算。"}</small>
           </span>
         </label>
         <details>

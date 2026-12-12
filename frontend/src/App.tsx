@@ -62,6 +62,7 @@ import {
 import { SUBAGENT_DETAILS, type SupervisionLinks } from "./SubagentDetails";
 import {
   SUBAGENT_WORKFLOWS,
+  SUBAGENT_WORKFLOWS_V3,
   TurnSettings,
   submissionOptions,
   type DraftOptions,
@@ -355,7 +356,8 @@ export default function App() {
       !localTask &&
       lineage?.kind !== "side_chat" &&
       !closed,
-    workflows = runtimeCapabilities.includes(SUBAGENT_WORKFLOWS),
+    workflowsV3 = runtimeCapabilities.includes(SUBAGENT_WORKFLOWS_V3),
+    workflows = workflowsV3 || runtimeCapabilities.includes(SUBAGENT_WORKFLOWS),
     options = submissionOptions(draftOptions[key]),
     sandboxMode = draftOptions[key]?.sandboxMode,
     hasSandbox = runtimeCapabilities.includes("command_sandbox_v1"),
@@ -960,6 +962,7 @@ export default function App() {
                   "run.status",
                   "plan.updated",
                   "task.created",
+                  "task.extended",
                   "task.updated",
                   "subagents.waiting",
                   "subagents.joined",
@@ -1161,8 +1164,11 @@ export default function App() {
         await refreshCapabilities(() => true);
         if (!capabilityRef.current?.includes(SUBAGENTS) ||
             (sandboxMode && !capabilityRef.current.includes("command_sandbox_v1")) ||
-            (needsWorkflows && !capabilityRef.current.includes(SUBAGENT_WORKFLOWS)))
+            (needsWorkflows && !capabilityRef.current.includes(SUBAGENT_WORKFLOWS) &&
+              !capabilityRef.current.includes(SUBAGENT_WORKFLOWS_V3)))
           throw new Error("当前服务不支持子智能体。请更新服务或取消本轮选择。");
+        if (subagents === "auto" && workflowsV3 !== capabilityRef.current.includes(SUBAGENT_WORKFLOWS_V3))
+          throw new Error("服务的自动分工范围已变更，请核对本轮选项后再发送。");
       }
       const attempt = submissions.current.prepare(
         sid,
@@ -2480,6 +2486,7 @@ export default function App() {
                             key={p.id}
                             pending={p}
                             subagentMode={run.subagents}
+                            workflowsV3={workflowsV3}
                             subagentSandbox={run.subagent_sandbox}
                             choices={run.subagent_choices}
                             followup={!!run.subagent_options?.followup}
@@ -2732,6 +2739,7 @@ export default function App() {
                           onSkills={() => void openSkills()}
                           subagents={subagents}
                           workflows={workflows}
+                          workflowsV3={workflowsV3}
                           onSubagents={
                             supportsSubagents &&
                             !busy &&
@@ -3211,6 +3219,7 @@ export default function App() {
       </main>
       {editingTurn === key && workflows && supportsSubagents && subagents !== "off" && !busy && (
         <TurnSettings mode={subagents} value={draftOptions[key] || {}} files={chosenFiles}
+          workflowsV3={workflowsV3}
           sandbox={hasSandbox ? globalSandbox : undefined}
           onClose={() => setEditingTurn(null)}
           onSave={(value) => {

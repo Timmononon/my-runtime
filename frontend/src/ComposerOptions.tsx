@@ -184,6 +184,7 @@ export function ComposerMenu({
   onSkills,
   subagents = "off",
   workflows,
+  workflowsV3,
   onSubagents,
   canCompact,
   compactReason,
@@ -195,6 +196,7 @@ export function ComposerMenu({
   onSkills: () => void;
   subagents?: SubagentMode;
   workflows?: boolean;
+  workflowsV3?: boolean;
   onSubagents?: (mode: SubagentMode) => void;
   canCompact: boolean;
   compactReason: string;
@@ -230,6 +232,7 @@ export function ComposerMenu({
           <SubagentChoices
             mode={subagents}
             workflows={workflows}
+            workflowsV3={workflowsV3}
             choose={(mode) => {
               setOpen(null);
               onSubagents(mode);

@@ -377,19 +377,22 @@ class Engine:
             nonlocal token_total, task_action, task_context_extra, capability_reply, capability_context_extra
             task_action = False
             capability_reply = False
-            if supervision and supervision.ticket:
-                # The approved batch has already run. A new control step must
-                # never dispatch more work during the tool-free synthesis.
-                supervision.prepare_synthesis(messages, run["system"], config)
-                summary = await self._generate(messages, run["system"], context,
-                                               dataclasses.replace(config, model_retries=0), deadline,
-                                               tools_override=[], purpose="subagent_synthesis")
-                supervision.guard()
-                return summary
             purpose = "subagent_delegation" if force_delegation else "main"
+            proposed = None
+            if supervision and supervision.ticket:
+                purpose = "subagent_synthesis"
+                proposed = supervision.prepare_synthesis(
+                    messages, run["system"], config, self.registry.get("task_delegate").spec)
+                context.services["active_tools"] = {spec.name for spec in proposed}
+                if not proposed or task_control is None and capability_gate is None:
+                    return await self._generate(messages, run["system"], context,
+                                                dataclasses.replace(config, model_retries=0), deadline,
+                                                tools_override=proposed, purpose=purpose)
+                # An optional control policy must authorize the new action
+                # from current evidence, never reuse the previous decision.
             if capability_gate is not None:
                 scope = context.services.get("skill_scope")
-                offered = [spec for spec in self._offered_specs(context)
+                offered = [spec for spec in (proposed or self._offered_specs(context))
                            if spec.name not in self.policy.denied_tools
                            and (scope is None or scope.check_tool(spec.name))]
                 source = capability_gate.prepare(messages, offered, self.store.usage(rid))
@@ -436,14 +439,15 @@ class Engine:
                 if capability_gate.current["status"] in {"missing_capability", "needs_clarification"}:
                     capability_reply = True
                     return ModelTurn(capability_gate.current["reply"], finish_reason="completed")
-                return await self._generate(messages, run["system"], context, config, deadline, purpose=purpose)
+                return await self._generate(messages, run["system"], context, config, deadline,
+                                            tools_override=proposed, purpose=purpose)
             if task_control is None:
                 return await self._generate(messages, run["system"], context, config, deadline, purpose=purpose)
             scope = context.services.get("skill_scope")
-            offered = [spec for spec in self._offered_specs(context)
+            offered = [spec for spec in (proposed or self._offered_specs(context))
                        if spec.name not in self.policy.denied_tools
                        and (scope is None or scope.check_tool(spec.name))]
-            source = task_control.request(messages, offered)
+            source = task_control.request(messages, offered, peer_observations=self._peer_observations(context))
             control_system = run["system"] + "\n\n" + CONTROL_SYSTEM
             estimated = estimate_tokens(source, [], control_system)
             task_context_extra = max(0, estimated - estimate_tokens(messages, offered, run["system"]))
@@ -601,7 +605,7 @@ class Engine:
                 worker_mode = (tool_services.get("task_binding") or {}).get("subagent_mode")
                 policy_stopped = (capability_reply or (task_control is not None and
                                   task_control.current_state.get("decision") in {"clarify", "unsupported"}))
-                if policy_stopped and (force_delegation or worker_mode) and not (supervision and supervision.ticket):
+                if policy_stopped and (force_delegation or worker_mode or supervision and supervision.ticket):
                     # Keep the policy's actual limitation or clarification visible.
                     # Neither an unstarted assignment nor a blocked child finished.
                     assistant = Message("assistant", turn.text)
@@ -617,6 +621,7 @@ class Engine:
                 delegating = bool(supervision and any(call.name == "task_delegate" for call in turn.tool_calls))
                 if supervision:
                     if supervision.ticket:
+                        supervision.guard()
                         # A human correction may race with the provider's last
                         # delta. Reuse this batch, charge the old response and
                         # only request a revision if budget still permits it.
@@ -626,8 +631,11 @@ class Engine:
                             messages.extend(injected)
                             checkpoint(messages)
                             continue
-                        if turn.tool_calls or not turn.text.strip():
-                            outcome.status, outcome.error = "failed", "Subagent synthesis requires a text answer without tools"
+                        if turn.tool_calls and not (supervision.can_extend and delegating and len(turn.tool_calls) == 1):
+                            outcome.status, outcome.error = "failed", "Only one authorized additional batch may follow results"
+                            break
+                        if not turn.tool_calls and not turn.text.strip():
+                            outcome.status, outcome.error = "failed", "Subagent synthesis requires a text answer"
                             break
                     elif (force_delegation or delegating) and (len(turn.tool_calls) != 1 or not delegating):
                         outcome.status, outcome.error = "failed", "Subagent mode requires one standalone task_delegate call"
@@ -727,8 +735,8 @@ class Engine:
                                 and results[0].error_category == "steered"
                                 and any(item["steering"] for item in self.store.list_mailbox(sid))
                                 and not self.store.has_unresolved(sid)
-                                and not supervision.tasks.subagent_ticket(rid)
                                 and not any(item["tool_name"] == "task_delegate"
+                                            and item["tool_call_id"] == turn.tool_calls[0].id
                                             for item in self.store.tool_executions(rid))):
                             # Human steering withdrew an unapproved proposal.
                             # A new complete call must pass admission again.
@@ -844,6 +852,12 @@ class Engine:
             finally:
                 self.store._share_waiters.discard(context.run_id)
 
+    @staticmethod
+    def _peer_observations(context):
+        if (context.services.get("task_binding") or {}).get("subagent_mode"):
+            return context.services["tasks"].peer_context(context.session_id)
+        return ""
+
     async def _generate(self, messages, system, context, config, deadline, *, tools_override=None, emit_override=None,
                         purpose=None) -> ModelTurn:
         purpose = purpose or ("compaction" if tools_override == [] else "main")
@@ -853,13 +867,28 @@ class Engine:
             steer = context.services.get("steering")
             if steer and steer.is_set():
                 raise SteeringInterrupt
+            wire = copy.deepcopy(messages)
+            if (supervisor := context.services.get("subagent_run")) and purpose in {
+                    "main", "subagent_delegation", "subagent_synthesis"}:
+                supervisor.prior_context(wire)
+            offered_tools = self._offered_specs(context) if tools_override is None else tools_override
+            if purpose == "main" and (notes := self._peer_observations(context)):
+                # Peer observations never enter the steering mailbox or
+                # become instructions in the durable user transcript.
+                for message in reversed(wire):
+                    if message.role == "user":
+                        message.content += "\n\n" + notes
+                        if message.metadata.get("content_parts"):
+                            message.metadata["content_parts"].append({"type": "input_text", "text": "\n\n" + notes})
+                        break
+                if estimate_tokens(wire, offered_tools, system) + config.reserve_tokens > config.context_tokens:
+                    raise ContextBudgetExceeded("Subagent messages exceed the available context")
             limit = (min(config.max_model_requests, config.max_iterations)
                      if config.task_control == TASK_CONTROL_POLICY
                      or config.capability_gate in {CAPABILITY_GATE_POLICY, READINESS_GATE_POLICY}
                      else config.max_model_requests)
             receipt = await self._reserve(context, self.store.begin_model_request, context.run_id,
                                           limit=limit, purpose=purpose)
-            offered_tools = self._offered_specs(context) if tools_override is None else tools_override
             began, first_progress, output_received = time.monotonic(), False, False
             await context.emit("model.request", {"request_id": receipt, "model": getattr(self.model, "model", type(self.model).__name__),
                                                  "purpose": purpose})
@@ -873,10 +902,6 @@ class Engine:
                     await context.emit("model.first_progress", {"request_id": receipt, "latency_ms": round((time.monotonic() - began) * 1000, 3)})
                 await (emit_override or context.emit)(kind, payload)
 
-            wire = copy.deepcopy(messages)
-            if (supervisor := context.services.get("subagent_run")) and purpose in {
-                    "main", "subagent_delegation", "subagent_synthesis"}:
-                supervisor.prior_context(wire)
             task = asyncio.create_task(self.model.generate(wire, offered_tools, system=system,
                                                            emit=model_emit, cancel=context.cancel))
             cancelled = asyncio.create_task(context.cancel.wait())

@@ -30,6 +30,40 @@ async def submit(page, text):
     return (await response.json())["id"], response.request.post_data_json
 
 
+async def test_auto_peer_note_and_approved_additional_batch(workbench_server):
+    records(workbench_server)
+    async with workbench(workbench_server) as (page, api):
+        await choose(page, "自动判断")
+        rid, _ = await submit(page, REVIEW + "并补查")
+        await expect(page.get_by_role("region", name="本轮分工")).to_contain_text("执行")
+        await approve_batch(page)
+        card = progress(page)
+        await expect(card.locator(".approval-arguments")).to_contain_text("建议补查记录 B。")
+        await expect(card.get_by_role("heading", name="选择报告语言")).to_be_visible()
+        await card.get_by_role("button", name="允许这一次", exact=True).click()
+        await card.locator(".subagent-peer-log summary").click()
+        await expect(card.get_by_label("同级消息发送记录")).to_contain_text("建议补查记录 B。")
+        await card.get_by_role("button", name=re.compile("^中文")).click()
+        await card.get_by_role("button", name="确认回答").click()
+        await expect(page.get_by_role("heading", name="批准第 2 批分工吗？")).to_be_visible()
+        prior = await wait_run(api, rid, status="waiting_approval")
+        ticket = prior["subagent_ticket"]
+        assert ticket["batch_count"] == 1 and len(ticket["workers"]) == 2
+        assert len(ticket["peer_messages"]) == 1
+        await page.get_by_role("button", name="允许这一次", exact=True).click()
+        final = await wait_run(api, rid)
+        assert final["status"] == "completed" and "14 小时" in final["answer"], final.get("error")
+        assert final["subagent_ticket"]["id"] == ticket["id"]
+        await expect(card.get_by_role("status")).to_have_text("已完成 · 3/3")
+        await expect(card.locator(".subagent-row").last).to_contain_text("第 2 批")
+        await card.get_by_role("button", name="查看任务详情").click()
+        detail = page.get_by_role("region", name="任务详情")
+        await detail.locator(".subagent-peer-log summary").click()
+        await expect(detail.get_by_label("同级消息发送记录")).to_contain_text("建议补查记录 B。")
+        await expect(detail).to_contain_text("共 2 批")
+        await screenshot(page, "subagent-peer-batches.png")
+
+
 async def test_history_receipts_session_return_and_targeted_followup(workbench_server):
     records(workbench_server)
     async with workbench(workbench_server) as (page, api):
@@ -104,7 +138,7 @@ async def test_auto_approval_edit_role_verification_and_selected_attachment(work
         await options.get_by_text(re.compile("^可用角色")).click()
         for name in ["先编辑分工", "独立复核", "时间核验", "shared.txt"]:
             await options.get_by_role("checkbox", name=re.compile(name)).check()
-        await expect(options.get_by_role("checkbox", name=re.compile("执行"))).to_have_count(0)
+        await expect(options.get_by_role("checkbox", name=re.compile("执行")).first).to_be_visible()
         await screenshot(page, "subagents-turn-options.png")
         await options.get_by_role("button", name="应用到本轮").click()
         rid, submitted = await submit(page, REVIEW)

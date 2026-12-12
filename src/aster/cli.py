@@ -18,6 +18,7 @@ from aster.domain import to_dict
 from aster.paths import resolve_data_dir
 from aster.service import RunCoordinator
 from aster.state.store import ACTIVE, TERMINAL
+from aster.tasks.subagents import subagent_roles
 
 
 def parser():
@@ -49,7 +50,8 @@ def parser():
     run.add_argument("--sandbox", dest="sandbox_mode", choices=("read-only", "workspace-write"),
                      help="Limit every turn in this invocation to this mode or stricter, with command networking off.")
     run.add_argument("--subagents", choices=("review", "work", "auto"),
-                     help="This turn only. Auto may delegate local reads. Work permits approved actions.")
+                     help="First turn only. Auto can answer directly or delegate. Review is read-only. "
+                          "Auto and work allow execution roles under the existing permissions and sandbox.")
     run.add_argument("--edit-plan", action="store_true", help="Require review even for preauthorized delegation")
     run.add_argument("--verify", action="store_true", help="Add a separate reader to check completed assignments")
     run.add_argument("--profile", action="append", default=[], metavar="ID", help="Offer a selected subagent profile")
@@ -203,7 +205,7 @@ def _bound_requests(run):
         return
     for worker in ticket["workers"]:
         if (not worker["run_id"] or worker["state"] != "waiting"
-                or run["subagents"] != "work" and worker["role"] != "reader"):
+                or worker["role"] not in subagent_roles(run["subagents"])):
             continue
         for item in worker["pending_requests"]:
             if item["kind"] in {"approval", "question"} and item["state"] == "pending":
@@ -248,6 +250,19 @@ async def _wait_supervised(fetch, sink, sid, rid, mode, *, edit=None):
         sink.seen.add(request_id)
         if (edit and kind == "approval" and payload.get("editable") is True
                 and payload.get("tool_name") == "task_delegate" and len(key) == 3):
+            limit = 4
+            if "remaining_workers" in payload:
+                available = payload["remaining_workers"]
+                reserved = int(payload.get("verify") is True)
+                if type(available) is not int or available <= reserved:
+                    print("No assignment slots remain for this batch.", file=sys.stderr)
+                    await resolve(request_id, False)
+                    continue
+                limit = min(limit, available - reserved)
+                batch = payload.get("batch")
+                label = f"Batch {batch}. " if type(batch) is int and batch > 0 else ""
+                print(f"{label}Up to {limit} assignments in this batch."
+                      + (" One additional slot is reserved for verification." if reserved else ""), file=sys.stderr)
             print("Approval: task_delegate", json.dumps(payload["arguments"], ensure_ascii=False), file=sys.stderr)
             reply = (await _prompt("Approve [y], edit [e], or deny [N]? ")).strip().lower()
             if reply != "e":
@@ -265,6 +280,9 @@ async def _wait_supervised(fetch, sink, sid, rid, mode, *, edit=None):
                     continue
                 if not isinstance(plan, dict) or contains_sensitive_text(json.dumps(plan, ensure_ascii=False)):
                     print("Provide a plan without sensitive data.", file=sys.stderr)
+                    continue
+                if not isinstance(plan.get("workers"), list) or not 1 <= len(plan["workers"]) <= limit:
+                    print(f"Provide between 1 and {limit} assignments in this batch.", file=sys.stderr)
                     continue
                 print(json.dumps(plan, ensure_ascii=False), file=sys.stderr)
                 if (await _prompt("Approve this exact plan? [y/N] ")).strip().lower() != "y":
@@ -488,7 +506,7 @@ async def _remote_work(args, status):
                     raise RuntimeError("The running daemon does not support --sandbox. Update it before submitting.")
                 if mode and (not isinstance(capabilities, list) or "subagents_v1" not in capabilities):
                     raise RuntimeError("The running daemon does not support subagents")
-                if (options or mode == "auto") and "subagent_workflows_v2" not in capabilities:
+                if (options or mode == "auto") and not {"subagent_workflows_v2", "subagent_workflows_v3"}.intersection(capabilities):
                     raise RuntimeError("The running daemon does not support advanced subagent options")
             sid = args.session or (await request("POST", "/sessions", json={"cwd": str(args.cwd or Path.cwd()),
                       "agent_id": args.agent, "project_id": args.project}))["id"]

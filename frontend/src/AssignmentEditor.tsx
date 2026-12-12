@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { readableError, redact } from "./api";
 import { Modal } from "./ui";
-import { toggleItem } from "./SubagentOptions";
+import { canAssignWorker, toggleItem } from "./SubagentOptions";
 import { sandboxSummary } from "./SandboxSettings";
 import type {
   Assignment,
@@ -17,7 +17,28 @@ type Scope = {
   followup?: boolean;
   verify?: boolean;
   mode: SubagentMode;
+  workflowsV3?: boolean;
+  batchNumber?: number;
+  remainingWorkers?: number;
 };
+
+export function assignmentCapacity({ followup, verify, batchNumber, remainingWorkers }: Scope) {
+  if (followup && batchNumber && batchNumber > 1) return 0;
+  const limit = followup ? 1 : 4;
+  if (remainingWorkers === undefined) return limit;
+  if (!Number.isSafeInteger(remainingWorkers)) return 0;
+  return Math.max(0, Math.min(limit, remainingWorkers - Number(!!verify)));
+}
+
+export function AssignmentCapacity(scope: Scope) {
+  if (scope.remainingWorkers === undefined) return null;
+  return (
+    <p className="fine-print">
+      第 {scope.batchNumber || 1} 批 · 最多 {assignmentCapacity(scope)} 项
+      {scope.verify && "，另为只读复核员预留 1 个名额"}
+    </p>
+  );
+}
 
 export function AssignmentLimit({ sandbox }: { sandbox?: CommandSandbox }) {
   const summary = sandboxSummary(sandbox);
@@ -100,15 +121,18 @@ export function AssignmentList({
 
 export function validateAssignments(
   plan: AssignmentPlan,
-  { choices, mode, followup, sandbox }: Scope,
+  scope: Scope,
 ) {
+  const { choices, mode, sandbox, workflowsV3 } = scope;
+  const limit = assignmentCapacity(scope);
   if (!plan.title.trim() || !plan.goal.trim()) return "请填写总体名称和目标。";
-  if (plan.workers.length < 1 || plan.workers.length > (followup ? 1 : 4))
-    return "子任务数量超出本轮范围。";
+  if (!limit) return "本工单已无可用的分工名额。";
+  if (plan.workers.length < 1 || plan.workers.length > limit)
+    return `本批可分配 1 至 ${limit} 个子任务。`;
   for (const worker of plan.workers) {
     if (!worker.title.trim() || !worker.goal.trim())
       return "请填写每项工作的名称和目标。";
-    if (worker.role === "worker" && mode !== "work")
+    if (worker.role === "worker" && !canAssignWorker(mode, workflowsV3))
       return "本轮只允许只读审查。";
     if (sandbox?.mode === "read-only" && worker.required_writes?.length)
       return "本轮沙箱只读，请移除交付文件并将目标改为只读检查。";
@@ -153,18 +177,16 @@ export function validateAssignments(
 
 export function AssignmentEditor({
   plan,
-  choices,
-  sandbox,
-  mode,
-  followup,
-  verify,
   save,
   close,
+  ...scope
 }: Scope & {
   plan: AssignmentPlan;
   save: (plan: AssignmentPlan) => Promise<void>;
   close: () => void;
 }) {
+  const { choices, sandbox, mode, verify, workflowsV3 } = scope;
+  const execution = canAssignWorker(mode, workflowsV3);
   const [draft, setDraft] = useState(plan);
   const [review, setReview] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -192,7 +214,7 @@ export function AssignmentEditor({
         return copy;
       }),
     };
-    const reason = validateAssignments(clean, { choices, mode, followup, sandbox });
+    const reason = validateAssignments(clean, scope);
     if (reason) {
       setError(reason);
       return;
@@ -227,6 +249,7 @@ export function AssignmentEditor({
         className="supervision-edit-fields"
         key={review ? "confirm" : "edit"}
       >
+        <AssignmentCapacity {...scope} />
         {review ? (
           <>
             <p>请核对每个子任务。批准只对下列版本生效，工具仍按原权限执行。</p>
@@ -310,7 +333,7 @@ export function AssignmentEditor({
                   <label className="field">
                     权限范围
                     <select
-                      disabled={mode !== "work"}
+                      disabled={!execution}
                       value={worker.role || "reader"}
                       onChange={(e) =>
                         edit(index, {
@@ -322,7 +345,7 @@ export function AssignmentEditor({
                       }
                     >
                       <option value="reader">只读审查</option>
-                      {mode === "work" && (
+                      {execution && (
                         <option value="worker">分工执行</option>
                       )}
                     </select>
@@ -463,7 +486,7 @@ export function AssignmentEditor({
                 )}
               </fieldset>
             ))}
-            {!followup && draft.workers.length < 4 && (
+            {draft.workers.length < assignmentCapacity(scope) && (
               <button
                 className="text-button"
                 type="button"

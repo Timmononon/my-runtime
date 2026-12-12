@@ -1,6 +1,7 @@
 """Read-only supervision views and explicitly scoped workbench actions."""
 from __future__ import annotations
 
+import re
 from collections import Counter
 from typing import Literal
 
@@ -10,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from aster.state import StateError
 from aster.state.store import TERMINAL
 from aster.tasks.evidence import safe_text
+from aster.tools.peer_messages import MAX_TEXT, PER_TICKET
 
 
 class StopWorker(BaseModel):
@@ -108,6 +110,37 @@ def _pick(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
+def visible_batch(ticket, workers):
+    """Expose only plain peer notes between retained workers on this exact ticket."""
+    count = ticket.get("batch_count", 1)
+    if type(count) is not int or count < 1:
+        count = 1
+    members, projected = {}, []
+    for raw, item in zip(ticket["workers"], workers, strict=True):
+        batch = raw.get("batch", 1)
+        valid = type(batch) is int and 1 <= batch <= count
+        projected.append({**item, "batch": batch if valid else 1})
+        if valid and not raw.get("removed") and not raw.get("is_verifier"):
+            members[raw["id"]] = batch
+    messages, seen = [], set()
+    notes = ticket.get("peer_messages")
+    for row in notes[:PER_TICKET] if isinstance(notes, list) else ():
+        if not isinstance(row, dict):
+            continue
+        mid, sender, recipient = (row.get(key) for key in ("id", "from_worker_id", "to_worker_id"))
+        created, text = row.get("created_at"), row.get("text")
+        if (not all(isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", key) for key in (mid, sender, recipient))
+                or mid in seen or sender == recipient or sender not in members or members.get(recipient) != members[sender]
+                or not isinstance(text, str) or len(text) > MAX_TEXT
+                or type(created) not in (int, float) or not 0 <= created < 10**12):
+            continue
+        if text.strip() and safe_text(text, MAX_TEXT) == text:
+            messages.append({"id": mid, "from_worker_id": sender, "to_worker_id": recipient,
+                             "text": text, "created_at": created})
+            seen.add(mid)
+    return {"workers": projected, "batch_count": count, "peer_messages": messages}
+
+
 def visible_options(payload):
     options = payload.get("subagent_options") or {}
     view = _pick(options, ("edit_plan", "verify", "profiles", "share_attachments"))
@@ -172,7 +205,8 @@ def supervised_detail(coordinator, run_id):
     value = _pick(data, ("id", "title", "source_session_id", "parent_run_id", "state", "revision",
                          "attention", "wall_seconds"))
     value["parent_status"] = run["status"]
-    value["workers"] = [_worker_detail(worker, live=run["status"] not in TERMINAL) for worker in data["workers"]]
+    workers = [_worker_detail(worker, live=run["status"] not in TERMINAL) for worker in data["workers"]]
+    value.update(visible_batch(data, workers))
     choices = visible_choices(coordinator.store.run_request(run_id))
     names = {entry["id"]: entry["name"] for entry in choices["profiles"]}
     shared = {entry["attachment_id"]: entry["filename"] for entry in choices["attachments"]}

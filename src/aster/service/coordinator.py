@@ -41,6 +41,7 @@ from aster.state.store import ACTIVE, TERMINAL, dumps, identifier
 from aster.tools.factory import ToolFactory
 from aster.tools.feishu_webhook import FeishuWebhookTool
 from aster.tools.interaction import build_interaction_tools
+from aster.tools.peer_messages import PEER_TOOL, SubagentMessageTool
 from aster.tools.registry import Registry
 
 
@@ -384,7 +385,8 @@ class RunCoordinator:
             raise StateError("Task execution binding does not match its owned Worker session")
         if task_binding and any(snapshot_binding.get(key) != task_binding.get(key)
                                 for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role",
-                                            "subagent_mode", "runtime_worker")):
+                                            "subagent_mode", "runtime_worker", "batch", "delegation_id",
+                                            "attachment_grants")):
             raise StateError("Task execution binding changed before submission")
         if task_binding:
             self.tasks.worker_guard(session_id)
@@ -653,7 +655,8 @@ class RunCoordinator:
         if bool(task_binding) != bool(marker) or (task_binding and any(
                 marker.get(key) != task_binding.get(key)
                 for key in ("ticket_id", "worker_id", "source_session_id", "parent_run_id", "role", "subagent_mode",
-                            "initial_budget", "shared_budget", "is_verifier", "runtime_worker"))):
+                            "initial_budget", "shared_budget", "is_verifier", "runtime_worker",
+                            "batch", "delegation_id", "attachment_grants"))):
             raise StateError("Captured task binding no longer matches its Worker")
         if task_binding:
             self.tasks.worker_guard(run["session_id"], run["id"])
@@ -763,12 +766,19 @@ class RunCoordinator:
             denied.update(WORKSPACE_WRITES)
         if allowed is not None:
             denied.update(spec.name for spec in registry.specs() if spec.name not in allowed)
+        if registry.get(PEER_TOOL) is not None:
+            raise ConfigurationError("The subagent message tool name is reserved by Runtime")
         if task_binding and task_binding.get("subagent_mode"):
             if allowed is None:
                 raise StateError("Subagent tool ceiling is missing")
             registry = Registry([tool for tool in registry.all_tools()
                                  if tool.spec.name not in denied and scope.check_tool(tool.spec.name)
                                  and (task_binding["role"] != "reader" or tool.spec.risk == "read")])
+            # Only the Runtime's own bounded handoff may cross a reader's
+            # observational tool ceiling. It never grants a filesystem write.
+            if (not task_binding.get("is_verifier") and PEER_TOOL in allowed and PEER_TOOL not in denied
+                    and scope.check_tool(PEER_TOOL) and (targets := self.tasks.peer_targets(task_binding))):
+                registry.register(SubagentMessageTool(targets))
             services["registry"] = registry
         policy = PermissionPolicy(allowed_tools=set(permissions.get("auto_approve_tools", [])),
                                   denied_tools=denied, always_ask=set(permissions.get("ask_tools", [])))
@@ -785,6 +795,8 @@ class RunCoordinator:
         base = {"directory_list", "glob", "text_search", "file_read", "tool_search", "use_skill",
                 "memory_read", "session_search", "ask_user_question", "set_work_plan"}
         services["active_tools"] = base & {spec.name for spec in registry.specs()}
+        if registry.get(PEER_TOOL) is not None:
+            services["active_tools"].add(PEER_TOOL)
         webhook = registry.get("feishu_webhook_send")
         if (isinstance(webhook, FeishuWebhookTool) and webhook.spec.name not in denied
                 and scope.check_tool(webhook.spec.name)

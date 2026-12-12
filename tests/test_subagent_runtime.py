@@ -79,7 +79,7 @@ async def test_one_slot_real_readers_same_turn_evidence_and_unmodified_archive(t
             names = {tool.name for tool in child.calls[0]["tools"]}
             assert "file_read" in names and names.isdisjoint({"file_write", "task_get", "task_delegate"})
         assert [tool.name for tool in parent.calls[0]["tools"]] == ["task_delegate"]
-        assert parent.calls[1]["tools"] == []
+        assert [tool.name for tool in parent.calls[1]["tools"]] == ["task_delegate"]
         joined = evidence(parent.calls[1]["messages"])
         assert joined["state"] == "completed"
         for finding, path in zip(joined["workers"], paths, strict=True):
@@ -136,7 +136,7 @@ async def test_two_parents_yield_slots_and_steering_preserves_order(tmp_path):
         for parent in parents:
             assert len(parent.calls) == 2
             assert parent.calls[1]["messages"][-1].content == "Include the source"
-            assert parent.calls[1]["tools"] == []
+            assert [tool.name for tool in parent.calls[1]["tools"]] == ["task_delegate"]
         assert c._capacity._value == 2
 
 
@@ -281,7 +281,7 @@ async def test_denied_worker_cannot_pass_a_false_success_as_evidence(tmp_path):
         assert source.read_text() == "first\nsecond\n"
 
 
-async def test_illegal_second_batch_fails_and_explicit_recovery_reuses_original_ticket(tmp_path):
+async def test_reused_call_id_fails_and_explicit_recovery_reuses_original_ticket(tmp_path):
     original, recovered = FakeModel([delegate("first"), delegate("illegal")]), FakeModel([ModelTurn("Recovered")])
     parents = iter([original, recovered])
 

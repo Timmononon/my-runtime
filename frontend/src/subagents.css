@@ -131,6 +131,46 @@
   color: #8a4b10;
 }
 
+.subagent-peer-log {
+  min-width: 0;
+  margin-block: 5px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.subagent-peer-log > summary {
+  padding-block: 4px;
+  cursor: pointer;
+  color: var(--sage);
+}
+.subagent-peer-log > ol {
+  max-height: min(300px, 36dvh);
+  margin-top: 6px;
+  padding-inline: 12px;
+  overflow: auto;
+  list-style: none;
+  border-radius: 9px;
+  background: var(--paper);
+}
+.subagent-peer-log li {
+  padding-block: 9px;
+}
+.subagent-peer-log li + li {
+  border-top: 1px solid var(--line);
+}
+.subagent-peer-log time {
+  display: inline-block;
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+}
+.subagent-peer-log li p {
+  color: var(--ink);
+  font-size: 13px;
+  margin-top: 4px;
+  white-space: pre-wrap;
+}
+
 .subagent-row :is([data-state="failed"], [data-state="needs_reconciliation"]) {
   color: var(--danger);
 }

@@ -24,6 +24,7 @@ from aster.api.subagents import (
     session_worker,
     session_worker_detail,
     supervised_turns,
+    visible_batch,
     visible_choices,
     visible_options,
 )
@@ -40,6 +41,7 @@ from aster.domain import ToolResult, to_dict
 from aster.sandbox.policy import cap_sandbox
 from aster.service import ConfigurationError, RunCoordinator
 from aster.state import StateError
+from aster.tasks.subagents import subagent_roles
 
 MANAGEMENT_CAPABILITIES = ("management_v1", "mcp_health_v1", "automation_selection_v1", "performance_timeline_v1",
                            "browser_handoff_v1", "web_search_v1", "web_search_deepseek_v1", "memory_graph_v1", "memory_semantic_recall_v1",
@@ -48,7 +50,7 @@ MANAGEMENT_CAPABILITIES = ("management_v1", "mcp_health_v1", "automation_selecti
                            "task_triage_binary_v1", "github_tool_sources_v1", "task_worker_interactions_v1",
                            "feishu_cli_status_v1", "feishu_task_sources_v1", "execution_reconciliation_status_v1",
                            "desktop_workbench_v1", "subagents_v1", "command_sandbox_v1", "subagent_details_v1",
-                           "subagent_workflows_v2")
+                           "subagent_workflows_v2", "subagent_workflows_v3")
 
 
 def _subagent_progress(coordinator, run, mode):
@@ -63,7 +65,7 @@ def _subagent_progress(coordinator, run, mode):
         return None
     workers = []
     for worker in ticket["workers"]:
-        if mode in ("review", "auto") and worker["role"] != "reader":
+        if worker["role"] not in subagent_roles(mode):
             return None
         item = {key: worker[key] for key in ("id", "title", "role", "state", "session_id", "run_id")}
         item["pending_requests"] = [
@@ -75,7 +77,7 @@ def _subagent_progress(coordinator, run, mode):
         ]
         workers.append(item)
     fields = ("id", "source_session_id", "parent_run_id", "title", "state", "attention")
-    return {**{key: ticket[key] for key in fields}, "workers": workers}
+    return {**{key: ticket[key] for key in fields}, **visible_batch(ticket, workers)}
 
 
 def load_api_token(data_dir: Path) -> str:
@@ -426,7 +428,8 @@ def create_app(coordinator: RunCoordinator, *, token: str | None = None,
             # Display the captured ceiling even after settings change. An
             # assigned reader remains more restricted than an execution role.
             if sandbox := payload.get("snapshot", {}).get("sandbox"):
-                run["subagent_sandbox"] = cap_sandbox(sandbox, role="worker" if mode == "work" else "reader")
+                role = "worker" if "worker" in subagent_roles(mode) else "reader"
+                run["subagent_sandbox"] = cap_sandbox(sandbox, role=role)
             if options := visible_options(payload):
                 run["subagent_options"] = options
                 run["subagent_choices"] = visible_choices(payload)

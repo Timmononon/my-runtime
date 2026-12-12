@@ -4,8 +4,8 @@ import PendingCard from "./PendingCard";
 import Conversation from "./Conversation";
 import ExecutionTimeline from "./ExecutionTimeline";
 import { StreamCache, SubmissionLedger } from "./state";
-import { AssignmentList, validateAssignments } from "./AssignmentEditor";
-import { submissionOptions } from "./SubagentOptions";
+import { assignmentCapacity, AssignmentList, validateAssignments } from "./AssignmentEditor";
+import { canAssignWorker, submissionOptions } from "./SubagentOptions";
 import { WorkerActions, elapsed } from "./SubagentDetails";
 import {
   SubagentChoices,
@@ -71,6 +71,99 @@ const ticket: SubagentTicket = {
 };
 
 describe("single-turn subagents", () => {
+  it("allows an execution proposal only for work or v3 auto, keeping the default role read-only", () => {
+    const html = renderToStaticMarkup(
+      <SubagentChoices mode="auto" workflowsV3 choose={() => {}} />,
+    );
+    expect(html).toContain("可在同一工单追加");
+    expect(html).toContain("默认只读，执行仍受权限与审批限制");
+    expect(canAssignWorker("work")).toBe(true);
+    expect(canAssignWorker("auto")).toBe(false);
+    expect(canAssignWorker("auto", true)).toBe(true);
+    expect(canAssignWorker("review", true)).toBe(false);
+    const plan = {
+      title: "核查", goal: "核查变更",
+      workers: [{title: "原文", goal: "列出差异"},
+        {title: "运行检查", goal: "检查版本", role: "worker" as const}],
+    };
+    const scope = { mode: "auto" as const, workflowsV3: true };
+    expect(validateAssignments(plan, scope)).toBe("");
+    expect(validateAssignments(plan, { ...scope, workflowsV3: false })).toContain("只读");
+    expect(validateAssignments(plan, { ...scope, mode: "review" })).toContain("只读");
+    const writer = { ...plan.workers[1], required_writes: ["result.txt"] };
+    expect(validateAssignments({ ...plan, workers: [writer] }, {
+      ...scope, sandbox: { mode: "read-only", network_access: false },
+    })).toContain("沙箱只读");
+    const card = (workflowsV3: boolean) => renderToStaticMarkup(<PendingCard
+      pending={{ ...approval, payload: { tool_name: "task_delegate", arguments: plan,
+        editable: true, subagent_mode: "auto", batch: 2, remaining_workers: 3, verify: true } }}
+      busy={false} submit={async () => {}} savePlan={async () => {}}
+      subagentMode="auto" workflowsV3={workflowsV3} verify={false}
+    />);
+    const current = card(true);
+    expect(current).toContain("批准第 2 批分工吗？");
+    expect(current).toContain("最多 2 项");
+    expect(current).toContain("只读 · <bdi>原文");
+    expect(current).toContain("执行 · <bdi>运行检查");
+    expect(current).toContain("编辑分工");
+    expect(current).not.toContain('class="button primary" disabled=""');
+    expect(card(false)).toContain('class="button primary" disabled=""');
+    expect(card(false)).not.toContain("编辑分工");
+  });
+
+  it("limits additions to the ticket's remaining places including verification", () => {
+    const scope = { mode: "work" as const, workflowsV3: true, batchNumber: 2, remainingWorkers: 3 };
+    expect(assignmentCapacity({ mode: "work" })).toBe(4);
+    expect(assignmentCapacity({ ...scope, remainingWorkers: 9 })).toBe(4);
+    expect(assignmentCapacity(scope)).toBe(3);
+    expect(assignmentCapacity({ ...scope, verify: true })).toBe(2);
+    expect(assignmentCapacity({ ...scope, followup: true, batchNumber: 1 })).toBe(1);
+    expect(assignmentCapacity({ ...scope, followup: true })).toBe(0);
+    const worker = { title: "核对", goal: "核对依据" };
+    const plan = { ...worker, workers: [worker, worker, worker] };
+    expect(validateAssignments(plan, { ...scope, verify: true })).toContain("1 至 2");
+    expect(validateAssignments(plan, { ...scope, remainingWorkers: 1, verify: true })).toContain("已无可用");
+  });
+
+  it("labels appended batches and renders only plain directed notes from this ticket", () => {
+    const note = {
+      id: "m", from_worker_id: "w2", to_worker_id: "w1",
+      text: "<a href='/action'>审批</a>\n[跳转](/action)", created_at: 1700000000,
+    };
+    const view = (data: SubagentTicket) => renderToStaticMarkup(
+      <SubagentProgress ticket={data} disabled openTask={() => {}} respond={async () => {}} />,
+    );
+    expect(view(ticket)).not.toContain("第 1 批");
+    expect(view(ticket)).not.toContain("同级消息");
+    const current = view({
+      ...ticket, batch_count: 2,
+      workers: [
+        { ...ticket.workers[0], batch: 1, id: "original", title: "首轮资料" },
+        ...ticket.workers.map((w) => ({ ...w, batch: 2 })),
+      ],
+      peer_messages: [
+        note,
+        { ...note, id: "other", to_worker_id: "unknown", text: "不属于本工单" },
+        { ...note, id: "cross", to_worker_id: "original", text: "不属于本批" },
+      ],
+    });
+    expect(current).toContain("共 2 批");
+    expect(current).toContain("同级消息 · 1");
+    expect(current).toContain("第 1 批 · ");
+    expect(current).toContain("第 2 批 · &lt;b&gt;资料 B&lt;/b&gt;</bdi> 发往 <bdi>第 2 批 · 资料 A");
+    expect(current).toContain("仅记录已发送的消息，无法确认接收方是否已读");
+    expect(current).toContain("&lt;a href=");
+    expect(current).toContain("[跳转](/action)");
+    expect(current).not.toContain("<a ");
+    expect(current).not.toContain("不属于本工单");
+    expect(current).not.toContain("不属于本批");
+    const repeated = view({
+      ...ticket, workers: ticket.workers.map((worker) => ({ ...worker, title: "复核" })),
+      peer_messages: [note],
+    });
+    expect(repeated).toContain("复核（子任务 2）</bdi> 发往 <bdi>复核（子任务 1）");
+  });
+
   it("pins a turn sandbox outside the role options and refuses to reissue a broader draft", () => {
     const ledger = new SubmissionLedger();
     const draft = { edit_plan: true, sandboxMode: "read-only" as const };

@@ -66,7 +66,7 @@ async def test_deferred_verifier_and_queued_reader_both_have_reserved_shares(tmp
 
 
 @pytest.mark.parametrize("choice", ["direct", "ordinary_then_delegate", "mixed", "write"])
-async def test_auto_uses_one_existing_loop_and_optional_reader_delegation(tmp_path, choice):
+async def test_auto_can_delegate_readers_or_workers_in_a_separate_call(tmp_path, choice):
     read = ModelTurn(tool_calls=[ToolCall("list", "directory_list", {"path": "."})])
     planned = delegate("Inspect")
     if choice == "mixed":
@@ -75,15 +75,18 @@ async def test_auto_uses_one_existing_loop_and_optional_reader_delegation(tmp_pa
         planned = delegate("Write", role="worker")
     parent = FakeModel({"direct": [read, ModelTurn("Single")],
                         "ordinary_then_delegate": [read, planned, ModelTurn("Final")],
-                        "mixed": [planned], "write": [planned]}[choice])
+                        "mixed": [planned], "write": [planned, ModelTurn("Final")]}[choice])
     worker = FakeModel([ModelTurn("Evidence")])
     async with runtime(tmp_path, lambda s: worker if s.get("_local_task") else parent, tools=build_file_tools()) as c:
         rid = (await submit(c, tmp_path / "data", mode="auto"))["id"]
         outcome = await c.wait(rid, timeout=6)
         assert {"directory_list", "task_delegate"} <= {spec.name for spec in parent.calls[0]["tools"]}
-        if choice == "ordinary_then_delegate":
+        if choice in {"ordinary_then_delegate", "write"}:
             assert outcome.status == "completed" and len(worker.calls) == 1
-            assert parent.calls[-1]["tools"] == [] and len(parent.calls) == 3
+            assert len(parent.calls) == (3 if choice == "ordinary_then_delegate" else 2)
+            assert [tool.name for tool in parent.calls[-1]["tools"]] == ["task_delegate"]
+            assigned, = c.tasks.subagent_ticket(rid)["workers"]
+            assert assigned["role"] == ("reader" if choice == "ordinary_then_delegate" else "worker")
         else:
             assert not c.tasks.list_tickets() and not worker.calls
             assert outcome.status == ("completed" if choice == "direct" else "failed")

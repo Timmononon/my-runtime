@@ -74,6 +74,42 @@ class WorkbenchFixtureModel:
     def subagent_plan(self, prompt):
         """Exercise real reader or writer tools before accepting the parent's evidence."""
         assignment = self.settings.get("_local_task") or {}
+        if not assignment and prompt == "核对 Project K 的两份交付时间并补查":
+            def add_batch(items, tools):
+                assert [t.name for t in tools] == ["task_delegate"]
+                result = json.loads(items[-1].content)
+                assert result["batch_count"] == 1 and result["peer_message_count"] == 1
+                assert result["workers"][1]["answer"] == "已收到核验建议，采用中文。"
+                return ModelTurn(tool_calls=[ToolCall("extra-reader", "task_delegate", {
+                    "title": "补查", "goal": "复查时间", "workers": [{"title": "补查时间", "goal": "核查 B.txt"}]})])
+
+            def combine_batches(items, tools):
+                result = json.loads(items[-1].content)
+                assert [w["batch"] for w in result["workers"]] == [1, 1, 2]
+                assert "14 小时" in result["workers"][-1]["answer"]
+                return ModelTurn("补查记录 B，确认是 14 小时。")
+
+            return [ModelTurn(tool_calls=[ToolCall("first-pair", "task_delegate", {
+                "title": "交付核验", "goal": prompt,
+                "workers": [{"title": "发送建议", "goal": "发送核验建议"},
+                            {"title": "核对要求", "goal": "核对报告语言", "role": "worker"}]})]),
+                    add_batch, combine_batches]
+        if assignment.get("subagent_mode") == "auto" and prompt == "发送核验建议":
+            def send_hint(items, tools):
+                note = next(t for t in tools if t.name == "subagent_message")
+                recipient, = note.parameters["properties"]["to_worker_id"]["enum"]
+                return ModelTurn(tool_calls=[ToolCall("send-hint", "subagent_message", {
+                    "to_worker_id": recipient, "text": "建议补查记录 B。"})])
+
+            return [send_hint, ModelTurn("已提交核验建议。")]
+        if assignment.get("subagent_mode") == "auto" and prompt == "核对报告语言":
+            def check_hint(items, tools):
+                assert any("建议补查记录 B。" in item.content for item in items if item.role == "user")
+                assert "中文" in items[-1].content
+                return ModelTurn("已收到核验建议，采用中文。")
+
+            return [ModelTurn(tool_calls=[ToolCall("report-language", "ask_user_question", {
+                "question": "选择报告语言", "options": ["中文", "English"]})]), check_hint]
         if assignment.get("subagent_mode") == "work" and prompt == "检查受限写入":
             # A deliberately overconfident answer must remain in raw history
             # only when the real file tool was blocked by policy or the owner.
@@ -149,9 +185,9 @@ class WorkbenchFixtureModel:
         call_id = "delegate-" + uuid.uuid4().hex
 
         def combine(items, tools):
-            assert not tools
             result = next(item for item in reversed(items) if item.role == "tool" and item.tool_call_id == call_id)
             evidence = json.loads(result.content)
+            assert [t.name for t in tools] == ([] if followup or evidence["state"] != "completed" else ["task_delegate"])
             assert evidence["source"] == "subagent_results"
             assert len([w for w in evidence["workers"] if not w["is_verifier"]]) == len(workers)
             if evidence["state"] != "completed":

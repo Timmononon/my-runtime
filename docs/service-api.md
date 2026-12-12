@@ -32,15 +32,16 @@ allowed. The diagnostic endpoint is an authenticated local-operator action.
 `GET /capabilities` 返回 `subagents_v1` 时，普通交互对话的 `POST /sessions/{id}/runs`
 可传 `subagents`。省略或 `"off"` 沿用普通对话，`"review"` 仅分配本地只读任务，
 `"work"` 可按原权限分配执行任务。支持 `subagent_workflows_v2` 的服务还接受
-`"auto"`，由主智能体依照原权限直接完成或委派只读任务。选项只作用于此次请求。无人值守、侧边聊天和
+`"auto"`，由主智能体依照原权限直接完成或委派只读任务。服务返回 `subagent_workflows_v3` 时，
+`"auto"` 也可提议 `worker`，默认仍为 `reader`。选项只作用于此次请求。无人值守、侧边聊天和
 Worker 会话不能启用，运行中向 `/messages` 补充内容也不能切换模式。
 
 仅在启用且支持 `subagent_workflows_v2` 时传 `subagent_options`。各字段均可省略。
 
 | 字段 | 约束 |
 |---|---|
-| `edit_plan` | 布尔值。开启后要求分工审批，允许修改完整方案 |
-| `verify` | 布尔值。主分工 1 至 4 项，另加 1 名后置只读复核员，占用工单人数和本轮预算 |
+| `edit_plan` | 布尔值。开启后要求每批分工审批，允许修改本批完整方案 |
+| `verify` | 布尔值。每批 1 至 4 项，另加 1 名后置只读复核员，占用工单人数和本轮预算 |
 | `profiles` | 最多 16 个当前可用角色 ID。提交时固定指令和同提供商内的模型选择 |
 | `share_attachments` | 最多 20 个 ID，必须是本轮 `attachments` 的子集。任务实际接收的 ID 还须列入分工 |
 | `followup` | `{run_id,worker_id}` 指向同一会话内已结束且无未决影响的一项。只允许 `review` 或 `work` 开启一项新工作 |
@@ -54,6 +55,17 @@ Worker 会话不能启用，运行中向 `/messages` 补充内容也不能切换
 每项要求 `title`、`goal`，可选 `role`（默认 `reader`）、`profile`、`weight`（1 至 100 的整数）、
 `attachments`、`required_reads`、`required_writes`。两组文件分别最多 24 条，路径相对原工作区。
 执行角色才可声明写入。不同子任务不得声明同一输出。分工审批不替代后续操作的批准。
+
+在 `subagent_workflows_v3` 下，主智能体可在本批成功后再次单独调用 `task_delegate`。
+每次使用新调用 ID 和独立的审批及执行记录，沿用同一工单、请求预算和截止时间。
+追加方案只包含新增成员。分工审批的 `payload.batch` 从 1 开始，`remaining_workers`
+包含本批复核员的名额，`verify` 表示是否预留该名额。定向跟进和手动恢复不开放追加。
+
+`GET /runs/{id}` 的 `subagent_ticket` 和 `GET /runs/{id}/subagents` 均提供
+`batch_count`、`workers[].batch` 与 `peer_messages[]`。同级消息记录含
+`id`、`from_worker_id`、`to_worker_id`、`text` 和 `created_at`（Unix 秒）。
+消息由受限工具 `subagent_message` 接受 `{to_worker_id,text}`，发送者由运行绑定确定。
+正文是未受信任的纯文本，最多 500 字。仅确认发送，不代表已读。消息不会启动新运行。
 
 | 接口 | 用途 |
 |---|---|

@@ -17,6 +17,7 @@ from aster.policy.approval import ApprovalWithdrawn, ApprovedPlan
 from aster.sandbox.policy import COMMANDS, WORKSPACE_TOOLS, WORKSPACE_WRITES
 from aster.state import StateError, Store
 from aster.state.store import dumps
+from aster.tools.peer_messages import PEER_TOOL, SubagentMessageTool
 from aster.tools.registry import Registry
 
 
@@ -64,9 +65,11 @@ class Dispatcher:
         return None
 
     @staticmethod
-    def _task_denial(context: ToolContext, tool=None):
+    def _task_denial(context: ToolContext, tool=None, arguments=None):
         guard = context.services.get("task_guard")
         if guard is None:
+            if tool is not None and tool.spec.name == PEER_TOOL:
+                return rejected("Messages require a supervised assignment", "permission")
             return None
         try:
             # The closure reads the durable binding again; model arguments and
@@ -74,6 +77,18 @@ class Dispatcher:
             binding = guard()
         except (StateError, KeyError, ValueError, TypeError, OSError):
             return rejected("The supervising task is stopped or requires reconciliation", "permission")
+        if tool is not None and tool.spec.name == PEER_TOOL:
+            registry = context.services.get("registry")
+            tasks = context.services.get("tasks")
+            if (type(tool) is not SubagentMessageTool or registry is None or registry.get(PEER_TOOL) is not tool
+                    or not binding or not binding.get("subagent_mode") or binding.get("is_verifier") or not tasks):
+                return rejected("Only supervised peers may use the Runtime message tool", "permission")
+            if arguments is not None:
+                try:
+                    tasks.check_peer_message(context, binding, arguments)
+                except (KeyError, StateError, TypeError, OSError, ValueError):
+                    return rejected("Check the sibling, message text and remaining quota", "permission")
+            return None  # Normal policy, hooks, approval and execution intent still apply.
         if binding and tool is not None:
             if tool.spec.name in {"task_delegate", "task_cancel"}:
                 return rejected("Workers cannot delegate recursively or cancel their supervising task", "permission")
@@ -112,7 +127,7 @@ class Dispatcher:
             if not isinstance(spec, ToolSpec) or spec.name != tool.spec.name or spec.parameters != tool.spec.parameters:
                 return None, rejected("Tool classifier returned an invalid execution contract", "permission")
             tool = EffectiveTool(tool, spec)
-        if denial := self._task_denial(context, tool) or self._sandbox_denial(context, call):
+        if denial := self._task_denial(context, tool, call.arguments) or self._sandbox_denial(context, call):
             return None, denial
         decision = self.policy.evaluate(tool.spec, call, context)
         if decision.action == "deny":
@@ -135,15 +150,15 @@ class Dispatcher:
             if not isinstance(spec, ToolSpec) or spec.name != original_tool.spec.name or spec.parameters != original_tool.spec.parameters:
                 return None, rejected("Tool classifier returned an invalid post-hook execution contract", "permission")
             tool = EffectiveTool(original_tool, spec)
-        if denial := self._task_denial(context, tool) or (hooks and self._sandbox_denial(context, call)):
+        if denial := self._task_denial(context, tool, call.arguments) or (hooks and self._sandbox_denial(context, call)):
             return None, denial
         decision = self.policy.evaluate(tool.spec, call, context)
         if decision.action == "deny":
             return None, rejected(decision.reason, "permission")
-        if (call.name == "task_delegate" and (owner := context.services.get("subagent_run"))
-                and (decision.action == "ask" or owner.options.get("verify"))):
+        if call.name == "task_delegate" and (owner := context.services.get("subagent_run")):
             count = len(call.arguments["workers"])
-            if count + int(owner.options.get("verify", False)) > owner.tasks.settings()["max_workers"]:
+            if ((decision.action == "ask" or owner.options.get("verify") or owner.ticket)
+                    and count + int(owner.options.get("verify", False)) > owner.remaining_workers):
                 reason = ("Reserve one worker slot for independent verification"
                           if owner.options.get("verify") else "Too many workers for this Runtime")
                 return None, rejected(reason, "worker_limit")
@@ -165,7 +180,8 @@ class Dispatcher:
             request = {"tool_name": call.name, "tool_call_id": call.id, "arguments": call.arguments,
                        "arguments_hash": approved_digest, "reason": decision.reason, "risk": tool.spec.risk}
             if call.name == "task_delegate" and (owner := context.services.get("subagent_run")):
-                request.update(editable=True, subagent_mode=owner.mode)
+                request.update(editable=True, subagent_mode=owner.mode, batch=owner.next_batch,
+                               remaining_workers=owner.remaining_workers, verify=owner.options.get("verify", False))
             sandbox = context.services.get("sandbox")
             if sandbox and call.name in COMMANDS | WORKSPACE_WRITES:
                 request["sandbox"] = {"mode": sandbox.mode, "network_access": sandbox.network_access}

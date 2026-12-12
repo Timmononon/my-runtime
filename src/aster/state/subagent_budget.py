@@ -83,10 +83,13 @@ def check_reservation(db, rid, field, amount, waiting):
         if not worker["binding_json"] or worker["retired"]:
             raise BudgetExceeded("Incomplete subagent bindings")
         marker = json.loads(worker["binding_json"])
+        earlier = binding and marker.get("batch", 1) < binding.get("batch", 1)
         if (marker.get("parent_run_id") != parent_id or marker.get("ticket_id") != ticket["id"]
                 or marker.get("worker_id") != worker["id"]
                 or child and worker["request_id"] != f"local-task:{worker['id']}:0"
-                or binding and marker.get("shared_budget") != binding["shared_budget"]):
+                or earlier and worker["status"] != "completed"
+                or binding and not earlier and (marker.get("batch", 1) != binding.get("batch", 1)
+                                                 or marker.get("shared_budget") != binding["shared_budget"])):
             raise BudgetExceeded("Invalid subagent charge identity")
         if worker["started_at"] is None:
             if worker["status"] in (*ACTIVE, "completed") or (

@@ -3,7 +3,8 @@ import { redact } from "./api";
 import { Icon } from "./icons";
 import { sandboxSummary } from "./SandboxSettings";
 import type { AssignmentChoices, AssignmentPlan, CommandSandbox, Pending, SubagentMode } from "./types";
-import { AssignmentEditor, AssignmentLimit, AssignmentList, validateAssignments } from "./AssignmentEditor";
+import { AssignmentCapacity, AssignmentEditor, AssignmentLimit, AssignmentList, validateAssignments } from "./AssignmentEditor";
+import { canAssignWorker } from "./SubagentOptions";
 
 function riskLabel(risk?: string) {
   switch (risk) {
@@ -20,7 +21,7 @@ function riskLabel(risk?: string) {
   }
 }
 
-function isBatch(value: unknown, mode: SubagentMode): value is AssignmentPlan {
+function isBatch(value: unknown): value is AssignmentPlan {
   if (!value || typeof value !== "object") return false;
   const batch = value as Partial<AssignmentPlan>;
   const text = (item: unknown) => typeof item === "string" && item.trim().length > 0;
@@ -41,8 +42,7 @@ function isBatch(value: unknown, mode: SubagentMode): value is AssignmentPlan {
       (worker.weight===undefined || Number.isInteger(worker.weight) && worker.weight>=1 && worker.weight<=100) &&
       text(worker.title) &&
       text(worker.goal) &&
-      (worker.role === undefined || worker.role === "reader" ||
-        (mode === "work" && worker.role === "worker")),
+      (worker.role === undefined || worker.role === "reader" || worker.role === "worker"),
     )
   );
 }
@@ -52,6 +52,7 @@ export default function PendingCard({
   busy,
   submit,
   subagentMode = "off",
+  workflowsV3,
   subagentSandbox,
   choices,
   followup,
@@ -62,6 +63,7 @@ export default function PendingCard({
   busy: boolean;
   submit: (answer: string | boolean) => Promise<void>;
   subagentMode?: SubagentMode;
+  workflowsV3?: boolean;
   subagentSandbox?: CommandSandbox;
   choices?: AssignmentChoices;
   followup?: boolean;
@@ -77,12 +79,19 @@ export default function PendingCard({
     pending.payload.tool_name === "task_delegate";
   const args = redact(pending.payload.arguments || {});
   const sandbox = sandboxSummary(pending.payload.sandbox);
-  const batch = delegation && isBatch(args, subagentMode) ? args : null;
+  const scope = {
+    mode: subagentMode, choices, followup, sandbox: subagentSandbox, workflowsV3,
+    verify: workflowsV3 ? pending.payload.verify ?? verify : verify,
+    batchNumber: workflowsV3 ? pending.payload.batch : undefined,
+    remainingWorkers: workflowsV3 ? pending.payload.remaining_workers : undefined,
+  };
+  const append = (scope.batchNumber ?? 1) > 1;
+  const proposal = delegation && isBatch(args) ? args : null;
+  const batch = proposal && !canAssignWorker(subagentMode, workflowsV3) &&
+    proposal.workers.some((worker) => worker.role === "worker") ? null : proposal;
   const editable = batch && savePlan && pending.payload.editable &&
     pending.payload.subagent_mode===subagentMode && JSON.stringify(args)===JSON.stringify(pending.payload.arguments);
-  const scopeProblem = batch && (editable || subagentSandbox)
-    ? validateAssignments(batch, { mode: subagentMode, choices, followup, sandbox: subagentSandbox })
-    : "";
+  const scopeProblem = proposal ? validateAssignments(proposal, scope) : "";
   const parameters = approval && (
     <pre className="approval-arguments" tabIndex={0} aria-label="操作参数">
       {JSON.stringify(args, null, 2)}
@@ -103,7 +112,7 @@ export default function PendingCard({
           </span>
           <h3>
             {delegation
-              ? "批准此次分工吗？"
+              ? append ? `批准第 ${scope.batchNumber} 批分工吗？` : "批准此次分工吗？"
               : approval
                 ? "允许这次操作吗？"
                 : pending.payload.question || "请补充信息"}
@@ -114,18 +123,20 @@ export default function PendingCard({
         <>
           <p>
             {delegation
-              ? "本次批准仅用于启动分工。子智能体沿用当前权限，后续操作仍按需审批。"
+              ? append
+                ? "本次批准只在原工单追加这一批。权限与沙箱限制不变，后续操作仍按需审批。"
+                : "本次批准仅用于启动分工。子智能体沿用当前权限，后续操作仍按需审批。"
               : pending.payload.description ||
                 `Aster 希望调用 ${pending.payload.tool_name}。这次授权仅用于当前操作。`}
           </p>
           {delegation && <AssignmentLimit sandbox={subagentSandbox} />}
           {batch ? (
             <>
-              {verify && <p>分工结束后将增加一名只读审核员，独立复核会消耗本轮预算。</p>}
+              <AssignmentCapacity {...scope} />
+              {scope.verify && <p>分工结束后将增加一名只读审核员，独立复核会消耗本轮预算。</p>}
               <AssignmentList plan={batch} choices={choices}/>
               {editable && editing && savePlan && (
-                <AssignmentEditor plan={batch} mode={subagentMode} choices={choices} followup={followup} verify={verify}
-                  sandbox={subagentSandbox}
+                <AssignmentEditor plan={batch} {...scope}
                   close={()=>setEditing(false)} save={savePlan}/>
               )}
               <details className="subagent-parameters">
@@ -150,7 +161,7 @@ export default function PendingCard({
               {parameters}
             </>
           )}
-          {scopeProblem && <p role="alert">{scopeProblem} 请编辑分工或拒绝。</p>}
+          {scopeProblem && <p role="alert">{scopeProblem} {editable ? "请编辑分工或拒绝。" : "请拒绝此次分工。"}</p>}
           <div className="pending-actions">
             {editable && <button type="button" className="button secondary" disabled={busy}
               onClick={()=>setEditing(true)}>编辑分工</button>}

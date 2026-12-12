@@ -12,6 +12,7 @@ import { Icon } from "./icons";
 import { dateLabel, Empty, Markdown, Modal, Spinner, StatusChip } from "./ui";
 import { LatestRequest } from "./state";
 import PendingCard from "./PendingCard";
+import PeerMessages, { batchCount } from "./PeerMessages";
 import type { ManagedAgent, Pending } from "./types";
 import type {
   TaskCandidate,
@@ -456,6 +457,7 @@ export default function TaskBoard({
         ),
     );
   const actions = ticket ? taskActions(ticket) : null;
+  const batches = ticket?.origin === "subagent" ? batchCount(ticket) : 1;
 
   return (
     <div className="task-board-scroll">
@@ -791,7 +793,8 @@ export default function TaskBoard({
                       </section>
                     )}
                     <div className="task-workers">
-                      <h3>工作分配</h3>
+                      <h3>工作分配{batches > 1 && ` · 共 ${batches} 批`}</h3>
+                      {ticket.origin === "subagent" && <PeerMessages key={ticket.id} ticket={ticket} />}
                       {ticket.workers.map((worker) => (
                         <Card<"article">
                           render={(props) => <article {...props} />}
@@ -808,6 +811,7 @@ export default function TaskBoard({
                           </Card.Header>
                           <Card.Description>{worker.goal}</Card.Description>
                           <small>
+                            {batches > 1 && worker.batch && `第 ${worker.batch} 批 · `}
                             {worker.role === "reader"
                               ? "只读审查"
                               : "执行 Worker"}{" "}

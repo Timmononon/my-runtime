@@ -5,7 +5,7 @@ import json
 
 from aster.domain import ToolContext, ToolResult, ToolSpec
 from aster.state import StateError
-from aster.tasks.subagents import SUBAGENT_MODES
+from aster.tasks.subagents import SUBAGENT_MODES, subagent_roles
 
 _WORKER = {
     "type": "object",
@@ -36,7 +36,7 @@ class TaskTool:
             if subagents != "off":
                 if subagents not in SUBAGENT_MODES:
                     raise ValueError("Unknown subagent mode")
-                roles = ["reader", "worker"] if subagents == "work" else ["reader"]
+                roles = subagent_roles(subagents)
                 goal = {"type": "string", "minLength": 1, "maxLength": 8000}
                 paths = {"type": "array", "maxItems": 24, "uniqueItems": True,
                          "items": {"type": "string", "minLength": 1, "maxLength": 1024}}
@@ -54,11 +54,11 @@ class TaskTool:
                 }
                 fields.update(goal=goal, workers={"type": "array", "minItems": 1, "maxItems": 4, "items": assignment})
                 required = ["title", "goal", "workers"]
-                description = ("Assign one batch of 1–4 independent subagents for this turn. "
+                description = ("Assign 1–4 independent subagents per batch. Each batch requires its own authorization. "
                                "Give each a self-contained goal and disjoint scope. Declare required files "
                                "in required_reads / required_writes. Give more complex assignments a higher weight. "
                                "The Runtime waits for results before your final synthesis. "
-                               + ("Only local readers are allowed." if subagents != "work" else
+                               + ("Only local readers are allowed." if "worker" not in roles else
                                   "Defaults to reader. Set role=worker only for authorized actions."))
         elif action == "list":
             fields, required, risk = {}, [], "read"
